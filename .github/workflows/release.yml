@@ -20,7 +20,7 @@ env:
 jobs:
   build-linux:
     name: Build Linux (x86_64 .tar.gz & .deb)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -105,7 +105,7 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch_label }} .dmg)
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
