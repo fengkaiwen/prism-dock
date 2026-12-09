@@ -1,0 +1,631 @@
+use crate::model::{
+    DiskMountInfo, HostMetricsSample, NetIfSample, RawHostListeningSocket, SystemInfo,
+};
+use chrono::Local;
+use std::collections::HashMap;
+
+pub const FRAME_END_MARKER: &str = "<<<RSMON_FRAME_END>>>";
+
+/// Read-only POSIX shell streaming script executed over a single persistent SSH channel.
+/// Writes zero files on the remote server and avoids repeated SSH handshakes / auth.log noise.
+pub const REMOTE_STREAM_SCRIPT: &str = r#"export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+tick=0
+host_name=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)
+os_pretty=$( (. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME") || uname -sr 2>/dev/null || echo Linux )
+kern=$(uname -r 2>/dev/null || echo unknown)
+arch=$(uname -m 2>/dev/null || echo unknown)
+cpu_mod=$(grep -m1 -E 'model name|Model|Hardware' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//')
+cores=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+
+while :; do
+  printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
+  printf '===UPTIME===\n'
+  cat /proc/uptime 2>/dev/null
+  printf '===LOAD===\n'
+  cat /proc/loadavg 2>/dev/null
+  printf '===CPU===\n'
+  grep '^cpu' /proc/stat 2>/dev/null
+  printf '===MEM===\n'
+  cat /proc/meminfo 2>/dev/null
+  printf '===NET===\n'
+  cat /proc/net/dev 2>/dev/null
+  printf '===DISKIO===\n'
+  cat /proc/diskstats 2>/dev/null
+  if [ $((tick % 10)) -eq 0 ]; then
+    printf '===DF===\n'
+    timeout 3 df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || df -PT -B1 2>/dev/null
+  fi
+  printf '===SS===\n'
+  ss_out=$(ss -H -tulnp 2>/dev/null)
+  printf '%s\n' "$ss_out"
+  printf '===CGROUP===\n'
+  pids=$(printf '%s\n' "$ss_out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+  for p in $pids; do
+    if [ -r "/proc/$p/cgroup" ]; then
+      cg=$(tr '\n' ';' < "/proc/$p/cgroup" 2>/dev/null)
+      printf '%s|%s\n' "$p" "$cg"
+    fi
+  done
+  printf '<<<RSMON_FRAME_END>>>\n'
+  tick=$((tick + 1))
+  sleep 2 || exit 0
+done
+"#;
+
+#[derive(Debug, Clone, Default)]
+struct CpuTimes {
+    idle_all: u64,
+    total: u64,
+}
+
+/// Stateful stateful parser computing differential CPU%, Net B/s, and Disk IO B/s across frames.
+#[derive(Debug, Default)]
+pub struct HostStreamStatefulParser {
+    prev_uptime_secs: Option<f64>,
+    prev_cpu_total: Option<CpuTimes>,
+    prev_cpu_cores: Vec<CpuTimes>,
+    prev_net_totals: HashMap<String, (u64, u64)>,
+    prev_disk_sectors: HashMap<String, (u64, u64)>,
+    cached_disks: Vec<DiskMountInfo>,
+}
+
+impl HostStreamStatefulParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn parse_frame(
+        &mut self,
+        raw_frame: &str,
+    ) -> (SystemInfo, HostMetricsSample, Vec<RawHostListeningSocket>) {
+        let sections = split_sections(raw_frame);
+
+        let mut sys_info = SystemInfo::default();
+        if let Some(meta) = sections.get("META") {
+            for line in meta.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "hostname" => sys_info.hostname = v.trim().to_string(),
+                        "os" => sys_info.os_name = v.trim().to_string(),
+                        "kernel" => sys_info.kernel = v.trim().to_string(),
+                        "arch" => sys_info.arch = v.trim().to_string(),
+                        "cpu_model" => sys_info.cpu_model = v.trim().to_string(),
+                        "cores" => sys_info.cpu_cores = v.trim().parse().unwrap_or(1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Parse monotonic remote uptime
+        let mut remote_uptime_f = 0.0_f64;
+        if let Some(up) = sections.get("UPTIME") {
+            if let Some(first) = up.split_whitespace().next() {
+                remote_uptime_f = first.parse::<f64>().unwrap_or(0.0);
+                sys_info.uptime_secs = remote_uptime_f as u64;
+            }
+        }
+
+        let dt = match self.prev_uptime_secs {
+            Some(prev) if remote_uptime_f > prev => (remote_uptime_f - prev).max(0.2),
+            _ => 2.0,
+        };
+        if remote_uptime_f > 0.0 {
+            self.prev_uptime_secs = Some(remote_uptime_f);
+        }
+
+        let now = Local::now();
+        let mut sample = HostMetricsSample {
+            time_label: now.format("%H:%M:%S").to_string(),
+            ..Default::default()
+        };
+
+        // Load average
+        if let Some(load) = sections.get("LOAD") {
+            let mut parts = load.split_whitespace();
+            sample.load_1 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            sample.load_5 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            sample.load_15 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        }
+
+        // CPU usage (total & per-core)
+        if let Some(cpu_sec) = sections.get("CPU") {
+            let mut curr_cores = Vec::new();
+            for line in cpu_sec.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(tag) = parts.next() else { continue };
+                if !tag.starts_with("cpu") {
+                    continue;
+                }
+                let nums: Vec<u64> = parts.filter_map(|v| v.parse::<u64>().ok()).collect();
+                if nums.len() < 4 {
+                    continue;
+                }
+                let user = nums[0];
+                let nice = nums[1];
+                let system = nums[2];
+                let idle = nums[3];
+                let iowait = nums.get(4).copied().unwrap_or(0);
+                let irq = nums.get(5).copied().unwrap_or(0);
+                let softirq = nums.get(6).copied().unwrap_or(0);
+                let steal = nums.get(7).copied().unwrap_or(0);
+
+                let idle_all = idle.saturating_add(iowait);
+                let non_idle = user
+                    .saturating_add(nice)
+                    .saturating_add(system)
+                    .saturating_add(irq)
+                    .saturating_add(softirq)
+                    .saturating_add(steal);
+                let total = idle_all.saturating_add(non_idle);
+                let ct = CpuTimes { idle_all, total };
+
+                if tag == "cpu" {
+                    if let Some(ref prev) = self.prev_cpu_total {
+                        sample.cpu_total_pct = calc_cpu_pct(prev, &ct);
+                    }
+                    self.prev_cpu_total = Some(ct);
+                } else {
+                    curr_cores.push(ct);
+                }
+            }
+
+            if !curr_cores.is_empty() {
+                if self.prev_cpu_cores.len() == curr_cores.len() {
+                    sample.cpu_per_core_pct = self
+                        .prev_cpu_cores
+                        .iter()
+                        .zip(curr_cores.iter())
+                        .map(|(p, c)| calc_cpu_pct(p, c))
+                        .collect();
+                } else {
+                    sample.cpu_per_core_pct = vec![0.0; curr_cores.len()];
+                }
+                if sys_info.cpu_cores == 0 {
+                    sys_info.cpu_cores = curr_cores.len();
+                }
+                self.prev_cpu_cores = curr_cores;
+            }
+        }
+
+        // Memory & Swap
+        if let Some(mem_sec) = sections.get("MEM") {
+            let mut mem_map: HashMap<&str, u64> = HashMap::new();
+            for line in mem_sec.lines() {
+                if let Some((k, rest)) = line.split_once(':') {
+                    if let Some(num_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = num_str.parse::<u64>() {
+                            mem_map.insert(k.trim(), kb.saturating_mul(1024));
+                        }
+                    }
+                }
+            }
+            let total = mem_map.get("MemTotal").copied().unwrap_or(0);
+            let free = mem_map.get("MemFree").copied().unwrap_or(0);
+            let buffers = mem_map.get("Buffers").copied().unwrap_or(0);
+            let cached = mem_map.get("Cached").copied().unwrap_or(0);
+            let sreclaim = mem_map.get("SReclaimable").copied().unwrap_or(0);
+            let avail = mem_map
+                .get("MemAvailable")
+                .copied()
+                .unwrap_or_else(|| free.saturating_add(buffers).saturating_add(cached));
+
+            sample.mem_total_bytes = total;
+            sample.mem_available_bytes = avail.min(total);
+            sample.mem_used_bytes = total.saturating_sub(sample.mem_available_bytes);
+            sample.mem_cached_bytes = buffers.saturating_add(cached).saturating_add(sreclaim);
+            sample.swap_total_bytes = mem_map.get("SwapTotal").copied().unwrap_or(0);
+            let swap_free = mem_map.get("SwapFree").copied().unwrap_or(0);
+            sample.swap_used_bytes = sample.swap_total_bytes.saturating_sub(swap_free);
+        }
+
+        // Network interfaces & rates
+        if let Some(net_sec) = sections.get("NET") {
+            let mut curr_net = HashMap::new();
+            let mut if_samples = Vec::new();
+            let mut agg_rx_bps = 0.0;
+            let mut agg_tx_bps = 0.0;
+
+            for line in net_sec.lines() {
+                let Some((iface_raw, stats_raw)) = line.split_once(':') else {
+                    continue;
+                };
+                let iface = iface_raw.trim();
+                if iface.is_empty() || iface == "lo" {
+                    continue;
+                }
+                let cols: Vec<u64> = stats_raw
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                if cols.len() < 10 {
+                    continue;
+                }
+                let rx_bytes = cols[0];
+                let tx_bytes = cols[8];
+                curr_net.insert(iface.to_string(), (rx_bytes, tx_bytes));
+
+                let (rx_bps, tx_bps) = match self.prev_net_totals.get(iface) {
+                    Some(&(prev_rx, prev_tx)) => (
+                        rx_bytes.saturating_sub(prev_rx) as f64 / dt,
+                        tx_bytes.saturating_sub(prev_tx) as f64 / dt,
+                    ),
+                    None => (0.0, 0.0),
+                };
+
+                if !is_virtual_container_iface(iface) {
+                    agg_rx_bps += rx_bps;
+                    agg_tx_bps += tx_bps;
+                    if_samples.push(NetIfSample {
+                        name: iface.to_string(),
+                        rx_bps,
+                        tx_bps,
+                        total_rx_bytes: rx_bytes,
+                        total_tx_bytes: tx_bytes,
+                    });
+                }
+            }
+            self.prev_net_totals = curr_net;
+            sample.net_rx_bps = agg_rx_bps;
+            sample.net_tx_bps = agg_tx_bps;
+            sample.net_interfaces = if_samples;
+        }
+
+        // Disk block IO rates (/proc/diskstats)
+        if let Some(disk_sec) = sections.get("DISKIO") {
+            let mut curr_disk = HashMap::new();
+            let mut agg_rd_bps = 0.0;
+            let mut agg_wr_bps = 0.0;
+
+            for line in disk_sec.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 {
+                    continue;
+                }
+                let dev = cols[2];
+                if !is_whole_physical_disk(dev) {
+                    continue;
+                }
+                let rd_sectors = cols[5].parse::<u64>().unwrap_or(0);
+                let wr_sectors = cols[9].parse::<u64>().unwrap_or(0);
+                curr_disk.insert(dev.to_string(), (rd_sectors, wr_sectors));
+
+                if let Some(&(prev_rd, prev_wr)) = self.prev_disk_sectors.get(dev) {
+                    agg_rd_bps += (rd_sectors.saturating_sub(prev_rd) * 512) as f64 / dt;
+                    agg_wr_bps += (wr_sectors.saturating_sub(prev_wr) * 512) as f64 / dt;
+                }
+            }
+            self.prev_disk_sectors = curr_disk;
+            sample.disk_read_bps = agg_rd_bps;
+            sample.disk_write_bps = agg_wr_bps;
+        }
+
+        // Disk mount capacities (`df -PT -B1`)
+        if let Some(df_sec) = sections.get("DF") {
+            let parsed_df = parse_df_mounts(df_sec);
+            if !parsed_df.is_empty() {
+                self.cached_disks = parsed_df;
+            }
+        }
+        sample.disks = self.cached_disks.clone();
+
+        // Parse cgroup map for PIDs
+        let mut pid_cgroups: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
+        if let Some(cg_sec) = sections.get("CGROUP") {
+            for line in cg_sec.lines() {
+                if let Some((pid_str, cg_raw)) = line.split_once('|') {
+                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                        let cid = extract_container_id_from_cgroup(cg_raw);
+                        let unit = extract_systemd_unit_from_cgroup(cg_raw);
+                        pid_cgroups.insert(pid, (cid, unit));
+                    }
+                }
+            }
+        }
+
+        // Parse `ss -H -tulnp`
+        let raw_sockets = sections
+            .get("SS")
+            .map(|ss| parse_ss_listening(ss, &pid_cgroups))
+            .unwrap_or_default();
+
+        (sys_info, sample, raw_sockets)
+    }
+}
+
+fn calc_cpu_pct(prev: &CpuTimes, curr: &CpuTimes) -> f32 {
+    let total_d = curr.total.saturating_sub(prev.total);
+    let idle_d = curr.idle_all.saturating_sub(prev.idle_all);
+    if total_d == 0 {
+        0.0
+    } else {
+        ((total_d.saturating_sub(idle_d) as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+fn is_virtual_container_iface(iface: &str) -> bool {
+    iface.starts_with("veth")
+        || iface.starts_with("docker")
+        || iface.starts_with("br-")
+        || iface.starts_with("cni")
+        || iface.starts_with("flannel")
+        || iface.starts_with("virbr")
+        || iface.starts_with("cali")
+}
+
+fn is_whole_physical_disk(dev: &str) -> bool {
+    if dev.starts_with("loop")
+        || dev.starts_with("ram")
+        || dev.starts_with("dm-")
+        || dev.starts_with("sr")
+        || dev.starts_with("zram")
+    {
+        return false;
+    }
+    if dev.starts_with("nvme") || dev.starts_with("mmcblk") {
+        // e.g. `nvme0n1` is whole disk; `nvme0n1p1` is partition
+        if let Some(idx) = dev.rfind('p') {
+            let after = &dev[idx + 1..];
+            let before = &dev[..idx];
+            if !after.is_empty()
+                && after.chars().all(|c| c.is_ascii_digit())
+                && before.ends_with(|c: char| c.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if dev.starts_with("sd")
+        || dev.starts_with("vd")
+        || dev.starts_with("xvd")
+        || dev.starts_with("hd")
+    {
+        // `vda` is whole disk; `vda1` ends with digit
+        return !dev.ends_with(|c: char| c.is_ascii_digit());
+    }
+    false
+}
+
+fn parse_df_mounts(df_sec: &str) -> Vec<DiskMountInfo> {
+    let mut mounts = Vec::new();
+    let ignored_fs = [
+        "tmpfs",
+        "devtmpfs",
+        "overlay",
+        "squashfs",
+        "proc",
+        "sysfs",
+        "cgroup",
+        "cgroup2",
+        "efivarfs",
+        "nsfs",
+        "tracefs",
+        "debugfs",
+        "fuse.portal",
+    ];
+
+    for (idx, line) in df_sec.lines().enumerate() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        if idx == 0 && cols[0].eq_ignore_ascii_case("Filesystem") {
+            continue;
+        }
+        let device = cols[0];
+        let fs_type = cols[1];
+        if ignored_fs.iter().any(|f| fs_type.eq_ignore_ascii_case(f)) {
+            continue;
+        }
+        let mount_point = cols[6];
+        if mount_point.starts_with("/snap/")
+            || mount_point.starts_with("/var/lib/docker/overlay2")
+            || mount_point.starts_with("/run/")
+            || mount_point == "/boot/efi"
+        {
+            continue;
+        }
+        let Ok(total_bytes) = cols[2].parse::<u64>() else {
+            continue;
+        };
+        if total_bytes == 0 {
+            continue;
+        }
+        let used_bytes = cols[3].parse::<u64>().unwrap_or(0);
+        let avail_bytes = cols[4].parse::<u64>().unwrap_or(0);
+        mounts.push(DiskMountInfo {
+            device: device.to_string(),
+            mount_point: mount_point.to_string(),
+            total_bytes,
+            used_bytes,
+            avail_bytes,
+        });
+    }
+    mounts
+}
+
+fn split_sections(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut curr_key: Option<String> = None;
+    let mut curr_buf = String::new();
+
+    for line in raw.lines() {
+        if let Some(inner) = line
+            .strip_prefix("===")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            if let Some(k) = curr_key.take() {
+                map.insert(k, std::mem::take(&mut curr_buf));
+            }
+            curr_key = Some(inner.to_string());
+        } else if curr_key.is_some() {
+            curr_buf.push_str(line);
+            curr_buf.push('\n');
+        }
+    }
+    if let Some(k) = curr_key {
+        map.insert(k, curr_buf);
+    }
+    map
+}
+
+/// Extract a 64-character lowercase hexadecimal Docker/containerd container ID from cgroup v1 or v2 paths.
+pub fn extract_container_id_from_cgroup(cg_raw: &str) -> Option<String> {
+    // Check every token split by `/`, `-`, `.`, `:`, `;` for a 64-char hex string
+    for token in cg_raw.split(|c: char| !c.is_ascii_hexdigit()) {
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn extract_systemd_unit_from_cgroup(cg_raw: &str) -> Option<String> {
+    for part in cg_raw.split(|c| c == '/' || c == ';') {
+        let trimmed = part.trim();
+        if trimmed.ends_with(".service") && !trimmed.starts_with("docker") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Parse `ss -H -tulnp` output lines into structured listening sockets.
+pub fn parse_ss_listening(
+    ss_raw: &str,
+    pid_cgroups: &HashMap<u32, (Option<String>, Option<String>)>,
+) -> Vec<RawHostListeningSocket> {
+    let mut sockets = Vec::new();
+
+    for line in ss_raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let proto = cols[0].to_ascii_uppercase();
+        let state = cols[1];
+        // For TCP we want LISTEN; for UDP `ss -ulnp` shows UNCONN
+        if proto.starts_with("TCP") && state != "LISTEN" {
+            continue;
+        }
+        let local_addr_port = cols[4];
+        let Some((bind_addr, port)) = split_ss_addr_port(local_addr_port) else {
+            continue;
+        };
+
+        // Process column (e.g. `users:(("nginx",pid=1234,fd=6))`)
+        let proc_blob = if cols.len() >= 7 {
+            cols[6..].join(" ")
+        } else if cols.len() == 6 && cols[5].starts_with("users:") {
+            cols[5].to_string()
+        } else {
+            String::new()
+        };
+
+        let (proc_name, pid) = parse_ss_users_field(&proc_blob);
+        let (cgroup_container_id, systemd_unit) = pid
+            .and_then(|p| pid_cgroups.get(&p).cloned())
+            .unwrap_or((None, None));
+
+        sockets.push(RawHostListeningSocket {
+            protocol: proto,
+            bind_addr,
+            port,
+            pid,
+            process_name: proc_name,
+            cgroup_container_id,
+            systemd_unit,
+        });
+    }
+
+    sockets
+}
+
+fn split_ss_addr_port(addr_port: &str) -> Option<(String, u16)> {
+    let (raw_addr, port_str) = addr_port.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    // Strip interface zone like `0.0.0.0%wlp3s0` or `[::]` brackets
+    let cleaned_addr = raw_addr
+        .split('%')
+        .next()
+        .unwrap_or(raw_addr)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let addr = if cleaned_addr == "*" || cleaned_addr.is_empty() {
+        "0.0.0.0".to_string()
+    } else {
+        cleaned_addr.to_string()
+    };
+    Some((addr, port))
+}
+
+fn parse_ss_users_field(blob: &str) -> (String, Option<u32>) {
+    // Format: users:(("hbbs",pid=4120,fd=11),...)
+    let mut name = String::new();
+    if let Some(first_quote) = blob.find('"') {
+        let rest = &blob[first_quote + 1..];
+        if let Some(end_quote) = rest.find('"') {
+            name = rest[..end_quote].to_string();
+        }
+    }
+    let pid = blob.find("pid=").and_then(|idx| {
+        let after = &blob[idx + 4..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok()
+    });
+    if name.is_empty() {
+        name = "kernel/unknown".to_string();
+    }
+    (name, pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cgroup_container_id_extraction_v1_and_v2() {
+        let v2 = "0::/system.slice/docker-8f4e2b91a0c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9.scope;";
+        assert_eq!(
+            extract_container_id_from_cgroup(v2).as_deref(),
+            Some("8f4e2b91a0c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9")
+        );
+
+        let v1 = "12:pids:/docker/11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff;1:name=systemd:/";
+        assert_eq!(
+            extract_container_id_from_cgroup(v1).as_deref(),
+            Some("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
+        );
+
+        let native = "0::/system.slice/ssh.service;";
+        assert_eq!(extract_container_id_from_cgroup(native), None);
+        assert_eq!(
+            extract_systemd_unit_from_cgroup(native).as_deref(),
+            Some("ssh.service")
+        );
+    }
+
+    #[test]
+    fn test_parse_ss_listening_with_host_network_container() {
+        let cid = "8f4e2b91a0c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9".to_string();
+        let mut cgroups = HashMap::new();
+        cgroups.insert(4120, (Some(cid.clone()), None));
+        cgroups.insert(882, (None, Some("sshd.service".to_string())));
+
+        let ss_sample = r#"tcp   LISTEN 0      4096         0.0.0.0:21116      0.0.0.0:*    users:(("hbbs",pid=4120,fd=12))
+udp   UNCONN 0      0            0.0.0.0:21116      0.0.0.0:*    users:(("hbbs",pid=4120,fd=11))
+tcp   LISTEN 0      128          127.0.0.1:9000     0.0.0.0:*    users:(("docker-proxy",pid=1992,fd=4))
+tcp   LISTEN 0      128             [::]:22            [::]:*    users:(("sshd",pid=882,fd=3))"#;
+
+        let parsed = parse_ss_listening(ss_sample, &cgroups);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].port, 21116);
+        assert_eq!(parsed[0].process_name, "hbbs");
+        assert_eq!(parsed[0].cgroup_container_id, Some(cid));
+        assert_eq!(parsed[2].bind_addr, "127.0.0.1");
+        assert_eq!(parsed[2].port, 9000);
+        assert_eq!(parsed[3].port, 22);
+        assert_eq!(parsed[3].systemd_unit.as_deref(), Some("sshd.service"));
+    }
+}

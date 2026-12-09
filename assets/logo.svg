@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGlass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FBFF"/>
+      <stop offset="52%" stop-color="#E6F0FF"/>
+      <stop offset="100%" stop-color="#D4E5FF"/>
+    </linearGradient>
+    <linearGradient id="prismLeft" x1="15%" y1="10%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#7CC4FF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#0060DE" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="prismRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A8E1FF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#0060DE" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="pulseBeam" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#0060DE"/>
+      <stop offset="50%" stop-color="#00B4D8"/>
+      <stop offset="100%" stop-color="#30D158"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0044AA" flood-opacity="0.18"/>
+    </filter>
+  </defs>
+
+  <!-- macOS Liquid Glass Squircle Base -->
+  <rect x="28" y="28" width="456" height="456" rx="106" ry="106" fill="url(#bgGlass)" stroke="#FFFFFF" stroke-width="5" filter="url(#softShadow)"/>
+  <rect x="31" y="31" width="450" height="450" rx="103" ry="103" fill="none" stroke="#0060DE" stroke-opacity="0.14" stroke-width="2"/>
+
+  <!-- Subtle Ambient Refraction Halo -->
+  <circle cx="170" cy="155" r="115" fill="#60A5FA" fill-opacity="0.15"/>
+  <circle cx="345" cy="340" r="120" fill="#22D3EE" fill-opacity="0.16"/>
+
+  <!-- 3D Translucent Crystal Prism -->
+  <polygon points="256,96 122,366 256,396" fill="url(#prismLeft)" stroke="#FFFFFF" stroke-width="3.5" stroke-linejoin="round"/>
+  <polygon points="256,96 390,366 256,396" fill="url(#prismRight)" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="3.5" stroke-linejoin="round"/>
+  <line x1="256" y1="96" x2="256" y2="396" stroke="#FFFFFF" stroke-width="3" stroke-opacity="0.9"/>
+
+  <!-- Refracted Server Telemetry Heartbeat Pulse Wave -->
+  <path d="M 74 282 L 158 282 L 194 262 L 230 306 L 266 206 L 298 296 L 328 248 L 362 262 L 438 236"
+        fill="none" stroke="url(#pulseBeam)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 74 282 L 158 282 L 194 262 L 230 306 L 266 206 L 298 296 L 328 248 L 362 262 L 438 236"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Online Server Node Indicator Dot -->
+  <circle cx="438" cy="236" r="13" fill="#30D158" stroke="#FFFFFF" stroke-width="4"/>
+</svg>

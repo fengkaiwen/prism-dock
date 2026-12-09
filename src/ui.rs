@@ -1,0 +1,2969 @@
+use crate::correlator::{correlate_topology, CorrelatedTopology};
+use crate::model::{
+    format_bytes, format_rate_bps, format_uptime, BackendCommand, BackendEvent, ConnectionState,
+    ContainerServiceInfo, DockerSnapshot, LogEntry, MetricsHistory, PortBindingInfo,
+    PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo, MAX_LOG_LINES,
+};
+use crate::ssh_manage::{
+    analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionRequest,
+};
+use crate::ssh_worker::start_backend_stream;
+use crate::theme::{with_alpha, GlassPalette, UiPreferences};
+use crate::tray::{init_main_thread_tray, MainThreadTrayGuard, ICON_64_RGBA};
+use crate::ui_chart::{ChartKind, LiquidGlassBackdrop, MetricAreaChart};
+use iced::widget::{
+    button, canvas, column, container, mouse_area, progress_bar, row, rule, scrollable, slider,
+    space, stack, text, text_input, Column, Row,
+};
+use iced::{
+    mouse, window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow,
+    Size, Subscription, Task, Theme,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg(target_os = "linux")]
+pub const UI_FONT: Font = Font::with_name("WenQuanYi Micro Hei");
+#[cfg(target_os = "linux")]
+pub const MONO_FONT: Font = Font::with_name("WenQuanYi Micro Hei Mono");
+
+#[cfg(target_os = "macos")]
+pub const UI_FONT: Font = Font::with_name("PingFang SC");
+#[cfg(target_os = "macos")]
+pub const MONO_FONT: Font = Font::with_name("Menlo");
+
+#[cfg(target_os = "windows")]
+pub const UI_FONT: Font = Font::with_name("Microsoft YaHei UI");
+#[cfg(target_os = "windows")]
+pub const MONO_FONT: Font = Font::with_name("Consolas");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Overview,
+    Containers,
+    Ports,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeViewState {
+    pub config: ServerConfig,
+    pub connection: ConnectionState,
+    pub sys_info: SystemInfo,
+    pub history: MetricsHistory,
+    pub raw_sockets: Vec<RawHostListeningSocket>,
+    pub docker: DockerSnapshot,
+    pub topology: CorrelatedTopology,
+}
+
+impl NodeViewState {
+    fn new(config: ServerConfig) -> Self {
+        Self {
+            config,
+            connection: ConnectionState::Connecting,
+            sys_info: SystemInfo::default(),
+            history: MetricsHistory::default(),
+            raw_sockets: Vec::new(),
+            docker: DockerSnapshot::default(),
+            topology: CorrelatedTopology::default(),
+        }
+    }
+
+    fn recompute_topology(&mut self) {
+        self.topology =
+            correlate_topology(&self.docker.containers, &HashMap::new(), &self.raw_sockets);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveLogDrawer {
+    pub alias: String,
+    pub container_id: String,
+    pub container_name: String,
+    pub lines: VecDeque<LogEntry>,
+    pub paused: bool,
+    pub filter_query: String,
+    pub status_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddServerModalState {
+    pub hostname: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    pub alias: String,
+    pub alias_manually_edited: bool,
+    pub comment_note: String,
+    pub is_submitting: bool,
+    pub step: u8,
+    pub progress_text: String,
+    pub error_text: Option<String>,
+}
+
+impl Default for AddServerModalState {
+    fn default() -> Self {
+        Self {
+            hostname: String::new(),
+            port: "22".to_string(),
+            user: "root".to_string(),
+            password: String::new(),
+            alias: String::new(),
+            alias_manually_edited: false,
+            comment_note: String::new(),
+            is_submitting: false,
+            step: 0,
+            progress_text: String::new(),
+            error_text: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveOverlay {
+    AddServer(AddServerModalState),
+    ConfirmDelete {
+        alias: String,
+        plan: Result<DeletionPlan, String>,
+        is_deleting: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastBanner {
+    pub is_error: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    NoOp,
+    WindowOpened(window::Id),
+    WindowCloseRequested(window::Id),
+    StartWindowDrag,
+    StartWindowResize(window::Direction),
+    TrafficCloseClicked,
+    TrafficMinimizeClicked,
+    TrafficMaximizeClicked,
+    Backend(BackendEvent),
+    SelectServer(String),
+    SwitchTab(WorkspaceTab),
+    SearchFilterChanged(String),
+    ReloadConfigClicked,
+    ReconnectClicked(String),
+    // Theme & Liquid Glass controls
+    ToggleLightDarkClicked,
+    GlassAlphaSliderChanged(f32),
+    // Modals & Provisioning / Deletion
+    CloseOverlay,
+    DismissToast,
+    OpenAddServerModal,
+    AddFormHostnameChanged(String),
+    AddFormPortChanged(String),
+    AddFormUserChanged(String),
+    AddFormPasswordChanged(String),
+    AddFormAliasChanged(String),
+    AddFormNoteChanged(String),
+    SubmitProvisionNewServer,
+    RequestDeleteServer(String),
+    ConfirmExecuteDeleteServer(String),
+    // Container live logs
+    OpenContainerLogs {
+        alias: String,
+        container_id: String,
+        container_name: String,
+    },
+    CloseContainerLogs,
+    TogglePauseLogs,
+    ClearLogsView,
+    LogFilterChanged(String),
+    QuitAppClicked,
+}
+
+pub struct MonitorApp {
+    pub prefs: UiPreferences,
+    _native_tray: MainThreadTrayGuard,
+    main_window: Option<window::Id>,
+    cmd_tx: Option<UnboundedSender<BackendCommand>>,
+    server_order: Vec<String>,
+    nodes: HashMap<String, NodeViewState>,
+    selected_alias: Option<String>,
+    active_tab: WorkspaceTab,
+    search_query: String,
+    log_drawer: Option<ActiveLogDrawer>,
+    overlay: Option<ActiveOverlay>,
+    toast: Option<ToastBanner>,
+}
+
+fn build_transparent_window_settings() -> window::Settings {
+    let mut s = window::Settings::default();
+    s.size = Size::new(1440.0, 900.0);
+    s.min_size = Some(Size::new(1040.0, 660.0));
+    s.decorations = false;
+    s.transparent = true;
+    s.blur = true;
+    s.icon = window::icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok();
+    s
+}
+
+pub fn boot() -> (MonitorApp, Task<Message>) {
+    let prefs = UiPreferences::load();
+    let native_tray = init_main_thread_tray();
+    let (win_id, open_task) = window::open(build_transparent_window_settings());
+
+    let app = MonitorApp {
+        prefs,
+        _native_tray: native_tray,
+        main_window: Some(win_id),
+        cmd_tx: None,
+        server_order: Vec::new(),
+        nodes: HashMap::new(),
+        selected_alias: None,
+        active_tab: WorkspaceTab::Overview,
+        search_query: String::new(),
+        log_drawer: None,
+        overlay: None,
+        toast: None,
+    };
+
+    (app, open_task.map(Message::WindowOpened))
+}
+
+pub fn title(_state: &MonitorApp, _window: window::Id) -> String {
+    "PrismDock".to_string()
+}
+
+pub fn theme(state: &MonitorApp, _window: window::Id) -> Theme {
+    if state.prefs.is_light {
+        Theme::Light
+    } else {
+        Theme::Dark
+    }
+}
+
+pub fn daemon_style(state: &MonitorApp, _theme: &Theme) -> iced::theme::Style {
+    let pal = GlassPalette::resolve(&state.prefs);
+    iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: pal.fg,
+    }
+}
+
+pub fn subscription(_state: &MonitorApp) -> Subscription<Message> {
+    Subscription::batch([
+        window::close_requests().map(Message::WindowCloseRequested),
+        Subscription::run(start_backend_stream).map(Message::Backend),
+    ])
+}
+
+pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
+    match message {
+        Message::NoOp => Task::none(),
+        Message::WindowOpened(id) => {
+            state.main_window = Some(id);
+            Task::none()
+        }
+        Message::WindowCloseRequested(id) => {
+            if state.main_window == Some(id) {
+                state.main_window = None;
+            }
+            window::close(id)
+        }
+        Message::StartWindowDrag => {
+            if let Some(id) = state.main_window {
+                window::drag(id)
+            } else {
+                Task::none()
+            }
+        }
+        Message::StartWindowResize(dir) => {
+            if let Some(id) = state.main_window {
+                window::drag_resize(id, dir)
+            } else {
+                Task::none()
+            }
+        }
+        Message::TrafficCloseClicked => {
+            if let Some(id) = state.main_window.take() {
+                window::close(id)
+            } else {
+                Task::none()
+            }
+        }
+        Message::TrafficMinimizeClicked => {
+            if let Some(id) = state.main_window {
+                window::minimize(id, true)
+            } else {
+                Task::none()
+            }
+        }
+        Message::TrafficMaximizeClicked => {
+            if let Some(id) = state.main_window {
+                window::toggle_maximize(id)
+            } else {
+                Task::none()
+            }
+        }
+        Message::SelectServer(alias) => {
+            state.selected_alias = Some(alias);
+            Task::none()
+        }
+        Message::SwitchTab(tab) => {
+            state.active_tab = tab;
+            Task::none()
+        }
+        Message::SearchFilterChanged(q) => {
+            state.search_query = q;
+            Task::none()
+        }
+        Message::ReloadConfigClicked => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ReloadSshConfig);
+            }
+            Task::none()
+        }
+        Message::ReconnectClicked(alias) => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ReconnectNode { alias });
+            }
+            Task::none()
+        }
+        Message::ToggleLightDarkClicked => {
+            state.prefs.toggle_light_dark();
+            Task::none()
+        }
+        Message::GlassAlphaSliderChanged(pct) => {
+            state.prefs.glass_alpha = (pct / 100.0).clamp(0.42, 0.98);
+            state.prefs.save();
+            Task::none()
+        }
+        Message::CloseOverlay => {
+            // Prevent accidental backdrop close while keygen/SSH provisioning is mid-flight
+            let busy = matches!(
+                state.overlay,
+                Some(ActiveOverlay::AddServer(ref f)) if f.is_submitting
+            ) || matches!(
+                state.overlay,
+                Some(ActiveOverlay::ConfirmDelete { is_deleting: true, .. })
+            );
+            if !busy {
+                state.overlay = None;
+            }
+            Task::none()
+        }
+        Message::DismissToast => {
+            state.toast = None;
+            Task::none()
+        }
+        Message::OpenAddServerModal => {
+            state.overlay = Some(ActiveOverlay::AddServer(AddServerModalState::default()));
+            Task::none()
+        }
+        Message::AddFormHostnameChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    if !f.alias_manually_edited {
+                        f.alias = derive_default_alias(&v);
+                    }
+                    f.hostname = v;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormPortChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.port = v.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormUserChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.user = v;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormPasswordChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.password = v;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormAliasChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.alias_manually_edited = !v.trim().is_empty();
+                    f.alias = v;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormNoteChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.comment_note = v;
+                }
+            }
+            Task::none()
+        }
+        Message::SubmitProvisionNewServer => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if f.is_submitting {
+                    return Task::none();
+                }
+                let port_num = f.port.trim().parse::<u16>().unwrap_or(22);
+                if f.hostname.trim().is_empty() {
+                    f.error_text = Some("请输入远端服务器的 IP 地址或域名".to_string());
+                    return Task::none();
+                }
+                if f.alias.trim().is_empty() {
+                    f.alias = derive_default_alias(&f.hostname);
+                }
+                if f.alias.trim().is_empty() {
+                    f.error_text = Some("请输入节点连接别名（如 server-prod）".to_string());
+                    return Task::none();
+                }
+                if f.password.is_empty() {
+                    f.error_text = Some("请输入服务器一次性登录密码以自动部署生成的公钥".to_string());
+                    return Task::none();
+                }
+
+                f.is_submitting = true;
+                f.step = 1;
+                f.progress_text = "正在启动自动配对流水线...".to_string();
+                f.error_text = None;
+
+                let req = ProvisionRequest {
+                    alias: f.alias.trim().to_string(),
+                    hostname: f.hostname.trim().to_string(),
+                    port: port_num,
+                    user: if f.user.trim().is_empty() {
+                        "root".to_string()
+                    } else {
+                        f.user.trim().to_string()
+                    },
+                    password: f.password.clone(),
+                    comment_note: f.comment_note.trim().to_string(),
+                };
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::ProvisionNewServer(req));
+                }
+            }
+            Task::none()
+        }
+        Message::RequestDeleteServer(alias) => {
+            let plan = analyze_server_deletion(&alias);
+            state.overlay = Some(ActiveOverlay::ConfirmDelete {
+                alias,
+                plan,
+                is_deleting: false,
+            });
+            Task::none()
+        }
+        Message::ConfirmExecuteDeleteServer(alias) => {
+            if let Some(ActiveOverlay::ConfirmDelete {
+                ref mut is_deleting,
+                ..
+            }) = state.overlay
+            {
+                *is_deleting = true;
+            }
+            if state
+                .log_drawer
+                .as_ref()
+                .map(|d| d.alias == alias)
+                .unwrap_or(false)
+            {
+                state.log_drawer = None;
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::StopContainerLogs);
+                }
+            }
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::DeleteServer { alias });
+            }
+            Task::none()
+        }
+        Message::OpenContainerLogs {
+            alias,
+            container_id,
+            container_name,
+        } => {
+            state.log_drawer = Some(ActiveLogDrawer {
+                alias: alias.clone(),
+                container_id: container_id.clone(),
+                container_name: container_name.clone(),
+                lines: VecDeque::new(),
+                paused: false,
+                filter_query: String::new(),
+                status_error: None,
+            });
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::StartContainerLogs {
+                    alias,
+                    container_id,
+                    container_name,
+                });
+            }
+            Task::none()
+        }
+        Message::CloseContainerLogs => {
+            state.log_drawer = None;
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::StopContainerLogs);
+            }
+            Task::none()
+        }
+        Message::TogglePauseLogs => {
+            if let Some(ref mut d) = state.log_drawer {
+                d.paused = !d.paused;
+            }
+            Task::none()
+        }
+        Message::ClearLogsView => {
+            if let Some(ref mut d) = state.log_drawer {
+                d.lines.clear();
+            }
+            Task::none()
+        }
+        Message::LogFilterChanged(q) => {
+            if let Some(ref mut d) = state.log_drawer {
+                d.filter_query = q;
+            }
+            Task::none()
+        }
+        Message::QuitAppClicked => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::Shutdown);
+            }
+            crate::ssh_worker::cleanup_runtime_sock_dir();
+            iced::exit()
+        }
+        Message::Backend(ev) => handle_backend_event(state, ev),
+    }
+}
+
+fn derive_default_alias(hostname: &str) -> String {
+    let trimmed = hostname.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        format!("server-{}", parts[3])
+    } else {
+        parts
+            .first()
+            .unwrap_or(&trimmed)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect()
+    }
+}
+
+fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Message> {
+    match ev {
+        BackendEvent::Ready(tx) => {
+            state.cmd_tx = Some(tx);
+            Task::none()
+        }
+        BackendEvent::ServersDiscovered(servers) => {
+            state.server_order = servers.iter().map(|s| s.alias.clone()).collect();
+            let mut new_map = HashMap::new();
+            for s in servers {
+                let alias = s.alias.clone();
+                let entry = match state.nodes.remove(&alias) {
+                    Some(mut prev) => {
+                        prev.config = s;
+                        prev
+                    }
+                    None => NodeViewState::new(s),
+                };
+                new_map.insert(alias, entry);
+            }
+            state.nodes = new_map;
+            if state
+                .selected_alias
+                .as_ref()
+                .map(|a| !state.nodes.contains_key(a))
+                .unwrap_or(true)
+            {
+                state.selected_alias = state
+                    .server_order
+                    .iter()
+                    .find(|a| {
+                        state
+                            .nodes
+                            .get(*a)
+                            .map(|n| n.connection.is_online())
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .or_else(|| state.server_order.first().cloned());
+            }
+            Task::none()
+        }
+        BackendEvent::NodeConnectionChanged { alias, state: conn } => {
+            let became_online = conn.is_online();
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.connection = conn;
+            }
+            if became_online {
+                let cur_online = state
+                    .selected_alias
+                    .as_ref()
+                    .and_then(|a| state.nodes.get(a))
+                    .map(|n| n.connection.is_online())
+                    .unwrap_or(false);
+                if !cur_online {
+                    state.selected_alias = Some(alias);
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::NodeHostUpdated {
+            alias,
+            sys_info,
+            metrics,
+            raw_sockets,
+        } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.sys_info = sys_info;
+                node.history.push(metrics);
+                node.raw_sockets = raw_sockets;
+                node.recompute_topology();
+            }
+            Task::none()
+        }
+        BackendEvent::NodeDockerUpdated { alias, docker } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.docker = docker;
+                node.recompute_topology();
+            }
+            Task::none()
+        }
+        BackendEvent::ContainerLogBatch {
+            alias,
+            container_id,
+            lines,
+        } => {
+            if let Some(ref mut drawer) = state.log_drawer {
+                if drawer.alias == alias && drawer.container_id == container_id && !drawer.paused {
+                    for line in lines {
+                        if drawer.lines.len() >= MAX_LOG_LINES {
+                            drawer.lines.pop_front();
+                        }
+                        drawer.lines.push_back(line);
+                    }
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::ContainerLogError {
+            alias,
+            container_id,
+            error,
+        } => {
+            if let Some(ref mut drawer) = state.log_drawer {
+                if drawer.alias == alias && drawer.container_id == container_id {
+                    drawer.status_error = Some(error);
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::ProvisionProgress { step, detail } => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                f.step = step;
+                f.progress_text = detail;
+            }
+            Task::none()
+        }
+        BackendEvent::ProvisionFinished { result } => match result {
+            Ok(new_alias) => {
+                state.overlay = None;
+                state.selected_alias = Some(new_alias.clone());
+                state.toast = Some(ToastBanner {
+                    is_error: false,
+                    message: format!(
+                        "配对成功：已自动生成专属 Ed25519 密钥并将 `{}` 接入免密实时监控",
+                        new_alias
+                    ),
+                });
+                Task::none()
+            }
+            Err(err) => {
+                if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                    f.is_submitting = false;
+                    f.password.clear();
+                    f.error_text = Some(err);
+                }
+                Task::none()
+            }
+        },
+        BackendEvent::ServerDeleted { alias, result } => {
+            state.overlay = None;
+            match result {
+                Ok(msg) => {
+                    if state.selected_alias.as_deref() == Some(alias.as_str()) {
+                        state.selected_alias = None;
+                    }
+                    state.toast = Some(ToastBanner {
+                        is_error: false,
+                        message: msg,
+                    });
+                }
+                Err(err) => {
+                    state.toast = Some(ToastBanner {
+                        is_error: true,
+                        message: format!("删除节点 `{}` 失败: {}", alias, err),
+                    });
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::TrayShowWindow => {
+            if let Some(id) = state.main_window {
+                window::gain_focus(id)
+            } else {
+                let (id, open_task) = window::open(build_transparent_window_settings());
+                state.main_window = Some(id);
+                open_task.map(Message::WindowOpened)
+            }
+        }
+        BackendEvent::TrayToggleWindow => {
+            if let Some(id) = state.main_window.take() {
+                window::close(id)
+            } else {
+                let (id, open_task) = window::open(build_transparent_window_settings());
+                state.main_window = Some(id);
+                open_task.map(Message::WindowOpened)
+            }
+        }
+        BackendEvent::TrayExitRequested => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::Shutdown);
+            }
+            crate::ssh_worker::cleanup_runtime_sock_dir();
+            iced::exit()
+        }
+    }
+}
+
+pub fn view(state: &MonitorApp, _window: window::Id) -> Element<'_, Message> {
+    let pal = GlassPalette::resolve(&state.prefs);
+
+    // Z0: Liquid Glass ambient backdrop + GPUI Kit architectural micro-grid
+    let backdrop = canvas(LiquidGlassBackdrop { palette: pal })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    // Z1: Inset floating two-island desktop workspace (12px outer margin)
+    let sidebar = view_sidebar_island(state, pal);
+    let workspace = view_main_workspace(state, pal);
+
+    let main_islands = container(
+        row![sidebar, workspace]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Z2: Frameless 8-direction invisible perimeter resize handles (6px border)
+    let resize_frame = view_frameless_resize_borders();
+
+    // Z3: Conditional frosted modal / popover overlay
+    if let Some(ref overlay) = state.overlay {
+        let modal_layer = view_overlay_layer(state, overlay, pal);
+        stack![backdrop, main_islands, resize_frame, modal_layer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        stack![backdrop, main_islands, resize_frame]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
+
+fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+    let online_count = state
+        .nodes
+        .values()
+        .filter(|n| n.connection.is_online())
+        .count();
+    let total_count = state.server_order.len();
+
+    let traffic_lights = row![
+        traffic_dot_button(
+            Color::from_rgb8(255, 95, 86),
+            "×",
+            Message::TrafficCloseClicked
+        ),
+        traffic_dot_button(
+            Color::from_rgb8(255, 189, 46),
+            "−",
+            Message::TrafficMinimizeClicked
+        ),
+        traffic_dot_button(
+            Color::from_rgb8(40, 200, 64),
+            "+",
+            Message::TrafficMaximizeClicked
+        ),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+
+    let eyebrow = row![
+        traffic_lights,
+        space::horizontal().width(Length::Fixed(6.0)),
+        text("PrismDock")
+            .size(13.5)
+            .color(pal.fg)
+            .font(MONO_FONT),
+        space::horizontal(),
+        tinted_pill(
+            format!("{}/{} 在线", online_count, total_count),
+            if online_count > 0 {
+                pal.success
+            } else {
+                pal.warning
+            },
+            pal
+        ),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    let cta_row = row![
+        primary_filled_button("+ 新建配对服务器", Message::OpenAddServerModal, pal, true),
+        ghost_border_button("⟳", Message::ReloadConfigClicked, pal.fg_secondary, pal),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let header = mouse_area(
+        column![eyebrow, cta_row]
+            .spacing(10)
+            .padding(Padding::from([14, 14])),
+    )
+    .on_press(Message::StartWindowDrag)
+    .on_double_click(Message::TrafficMaximizeClicked);
+
+    let mut list_col = Column::new().spacing(7).padding(Padding::from([4, 10]));
+
+    if state.server_order.is_empty() {
+        list_col = list_col.push(
+            container(
+                column![
+                    text("暂无已配对的 SSH 服务器")
+                        .size(12.5)
+                        .color(pal.fg_secondary),
+                    text("点击上方「+ 新建配对服务器」一键生成公私钥并免密接入")
+                        .size(11)
+                        .color(pal.fg_muted),
+                ]
+                .spacing(4),
+            )
+            .padding(14),
+        );
+    }
+
+    for alias in &state.server_order {
+        let Some(node) = state.nodes.get(alias) else {
+            continue;
+        };
+        let is_selected = state.selected_alias.as_deref() == Some(alias.as_str());
+        list_col = list_col.push(view_sidebar_node_card(node, is_selected, pal));
+    }
+
+    let alpha_pct = (state.prefs.glass_alpha * 100.0).round();
+    let glass_slider = column![
+        row![
+            text("液态玻璃透光度").size(11).color(pal.fg_muted),
+            space::horizontal(),
+            text(format!("{:.0}%", alpha_pct))
+                .size(11)
+                .color(pal.fg_secondary)
+                .font(MONO_FONT),
+        ],
+        slider(42.0..=98.0, alpha_pct, Message::GlassAlphaSliderChanged).height(14.0),
+    ]
+    .spacing(3);
+
+    let footer = container(
+        column![
+            glass_slider,
+            row![
+                text("关闭窗口退驻托盘").size(11).color(pal.fg_muted),
+                space::horizontal(),
+                ghost_border_button("彻底退出", Message::QuitAppClicked, pal.destructive, pal),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8),
+    )
+    .padding(Padding::from([10, 14]));
+
+    container(
+        column![
+            header,
+            glass_divider(pal),
+            scrollable(list_col).height(Length::Fill),
+            glass_divider(pal),
+            footer,
+        ]
+        .width(Length::Fixed(288.0))
+        .height(Length::Fill),
+    )
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.sidebar_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        shadow: pal.card_shadow(),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn view_sidebar_node_card<'a>(
+    node: &'a NodeViewState,
+    selected: bool,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let is_online = node.connection.is_online();
+    let is_connecting = matches!(node.connection, ConnectionState::Connecting);
+
+    let (dot_color, status_text) = match &node.connection {
+        ConnectionState::Online { rtt_ms, .. } => (pal.success, format!("{}ms", rtt_ms)),
+        ConnectionState::Connecting => (pal.warning, "连接中".to_string()),
+        ConnectionState::MissingKey { .. } => (pal.destructive, "缺密钥".to_string()),
+        ConnectionState::AuthFailed { .. } => (pal.destructive, "认证失败".to_string()),
+        ConnectionState::Timeout { .. } => (pal.destructive, "超时".to_string()),
+        ConnectionState::Offline { .. } => (pal.destructive, "离线".to_string()),
+    };
+
+    let mut top_row = row![
+        text("●").size(11).color(dot_color),
+        text(&node.config.alias).size(13.5).color(pal.fg),
+        space::horizontal(),
+        text(status_text).size(11).color(dot_color).font(MONO_FONT),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    // Quick inline delete pill directly on unreachable server cards
+    if !is_online && !is_connecting {
+        let del_alias = node.config.alias.clone();
+        top_row = top_row.push(
+            button(text("删除").size(10.5).color(pal.destructive))
+                .padding([2, 7])
+                .on_press(Message::RequestDeleteServer(del_alias))
+                .style(move |_t, st| {
+                    let bg_a = if matches!(st, button::Status::Hovered) {
+                        0.24
+                    } else {
+                        0.12
+                    };
+                    button::Style {
+                        background: Some(Background::Color(with_alpha(pal.destructive, bg_a))),
+                        text_color: pal.destructive,
+                        border: Border {
+                            color: with_alpha(pal.destructive, 0.45),
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+
+    let addr_line = text(format!(
+        "{}@{}:{}",
+        node.config.user, node.config.hostname, node.config.port
+    ))
+    .size(11)
+    .color(pal.fg_secondary)
+    .font(MONO_FONT);
+
+    let mut card_col = column![top_row, addr_line].spacing(4);
+
+    if let Some(ref note) = node.config.comment_note {
+        let short_note: String = note.chars().take(28).collect();
+        card_col = card_col.push(text(short_note).size(10.5).color(pal.fg_muted));
+    }
+
+    if is_online {
+        if let Some(latest) = node.history.latest() {
+            let cpu = latest.cpu_total_pct;
+            let mem = latest.mem_pct();
+            let running_c = node
+                .topology
+                .containers
+                .iter()
+                .filter(|c| c.is_running())
+                .count();
+            let port_c = node.topology.host_ports.len();
+
+            card_col = card_col.push(
+                column![
+                    row![
+                        text(format!("CPU {:>4.1}%", cpu))
+                            .size(10.5)
+                            .color(pal.data_1)
+                            .font(MONO_FONT),
+                        space::horizontal(),
+                        text(format!("RAM {:>4.1}%", mem))
+                            .size(10.5)
+                            .color(pal.data_5)
+                            .font(MONO_FONT),
+                    ],
+                    mini_bar(cpu, pal.data_1, pal),
+                    mini_bar(mem, pal.data_5, pal),
+                    row![
+                        text(format!("容器 {} 运行", running_c))
+                            .size(10.5)
+                            .color(pal.fg_secondary),
+                        space::horizontal(),
+                        text(format!("{} 端口", port_c))
+                            .size(10.5)
+                            .color(pal.fg_secondary),
+                    ],
+                ]
+                .spacing(3),
+            );
+        }
+    } else if let Some(err) = node.connection.detail_message() {
+        let short_err: String = err.chars().take(32).collect();
+        card_col = card_col.push(text(short_err).size(10.5).color(pal.destructive));
+    }
+
+    let alias_clone = node.config.alias.clone();
+    button(card_col.padding(4))
+        .width(Length::Fill)
+        .on_press(Message::SelectServer(alias_clone))
+        .style(move |_theme, status| {
+            let bg = if selected {
+                pal.card_active_bg
+            } else if matches!(status, button::Status::Hovered) {
+                pal.card_hover_bg
+            } else {
+                pal.subtle_row_bg
+            };
+            let border_color = if selected {
+                pal.primary
+            } else if matches!(status, button::Status::Hovered) {
+                pal.border_specular
+            } else {
+                pal.border
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: pal.fg,
+                border: Border {
+                    color: border_color,
+                    width: if selected { 1.5 } else { 1.0 },
+                    radius: 11.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn view_main_workspace(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+    let mut col = Column::new()
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if let Some(ref toast) = state.toast {
+        let accent = if toast.is_error {
+            pal.destructive
+        } else {
+            pal.success
+        };
+        col = col.push(
+            container(
+                row![
+                    text(if toast.is_error { "⚠" } else { "✓" })
+                        .size(13)
+                        .color(accent),
+                    text(&toast.message).size(12.5).color(pal.fg),
+                    space::horizontal(),
+                    ghost_border_button("关闭", Message::DismissToast, pal.fg_secondary, pal),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .width(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.popover_bg)),
+                border: Border {
+                    color: with_alpha(accent, 0.55),
+                    width: 1.0,
+                    radius: 11.0.into(),
+                },
+                shadow: pal.card_shadow(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    let top_header = view_floating_header_bar(state, pal);
+    col = col.push(top_header);
+
+    let Some(ref sel_alias) = state.selected_alias else {
+        col = col.push(
+            container(
+                column![
+                    text("欢迎使用 PrismDock 棱镜监控")
+                        .size(18)
+                        .color(pal.fg),
+                    text("请从左侧选择一台服务器，或点击「+ 新建配对服务器」自动生成密钥接入")
+                        .size(13)
+                        .color(pal.fg_secondary),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_t| glass_card_style(pal)),
+        );
+        return col.into();
+    };
+
+    let Some(node) = state.nodes.get(sel_alias) else {
+        return col.into();
+    };
+
+    let sub_bar = view_segmented_toolbar(node, state.active_tab, &state.search_query, pal);
+    col = col.push(sub_bar);
+
+    let main_body: Element<'_, Message> = if !node.connection.is_online() {
+        view_offline_diagnostic(node, pal)
+    } else {
+        match state.active_tab {
+            WorkspaceTab::Overview => view_overview_tab(node, &state.search_query, pal),
+            WorkspaceTab::Containers => view_containers_only_tab(node, &state.search_query, pal),
+            WorkspaceTab::Ports => view_ports_only_tab(node, &state.search_query, pal),
+        }
+    };
+    col = col.push(main_body);
+
+    if let Some(ref drawer) = state.log_drawer {
+        col = col.push(view_log_drawer(drawer, pal));
+    }
+
+    col.into()
+}
+
+fn view_floating_header_bar(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+    let selected_node = state
+        .selected_alias
+        .as_ref()
+        .and_then(|a| state.nodes.get(a));
+
+    let left_info: Element<'_, Message> = if let Some(node) = selected_node {
+        let status_col = if node.connection.is_online() {
+            pal.success
+        } else if matches!(node.connection, ConnectionState::Connecting) {
+            pal.warning
+        } else {
+            pal.destructive
+        };
+        let meta = if node.connection.is_online() && !node.sys_info.os_name.is_empty() {
+            format!(
+                "{} · {} ({}) · {} 核 · 运行 {}",
+                node.sys_info.hostname,
+                node.sys_info.os_name,
+                node.sys_info.arch,
+                node.sys_info.cpu_cores.max(1),
+                format_uptime(node.sys_info.uptime_secs)
+            )
+        } else {
+            format!(
+                "{}@{}:{} {}",
+                node.config.user,
+                node.config.hostname,
+                node.config.port,
+                node.config.comment_note.as_deref().unwrap_or("")
+            )
+        };
+
+        column![
+            row![
+                text(&node.config.alias).size(18).color(pal.fg),
+                tinted_pill(node.connection.short_label(), status_col, pal),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(meta).size(11.5).color(pal.fg_secondary),
+        ]
+        .spacing(3)
+        .into()
+    } else {
+        text("多服务器实时监控中心").size(16).color(pal.fg).into()
+    };
+
+    let mode_toggle_label = if pal.is_light {
+        "☀ 亮色模式"
+    } else {
+        "🌙 暗色模式"
+    };
+
+    let mut right_controls = row![ghost_border_button(
+        mode_toggle_label,
+        Message::ToggleLightDarkClicked,
+        pal.fg,
+        pal
+    )]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(node) = selected_node {
+        right_controls = right_controls.push(ghost_border_button(
+            "重连",
+            Message::ReconnectClicked(node.config.alias.clone()),
+            pal.fg_secondary,
+            pal,
+        ));
+        right_controls = right_controls.push(ghost_border_button(
+            "删除节点",
+            Message::RequestDeleteServer(node.config.alias.clone()),
+            pal.destructive,
+            pal,
+        ));
+    }
+
+    let header_card = container(
+        row![left_info, space::horizontal(), right_controls]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([11, 16]))
+    .width(Length::Fill)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.titlebar_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        shadow: pal.card_shadow(),
+        ..Default::default()
+    });
+
+    mouse_area(header_card)
+        .on_press(Message::StartWindowDrag)
+        .on_double_click(Message::TrafficMaximizeClicked)
+        .into()
+}
+
+fn view_segmented_toolbar<'a>(
+    node: &'a NodeViewState,
+    active_tab: WorkspaceTab,
+    search_query: &'a str,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let running_cnt = node
+        .topology
+        .containers
+        .iter()
+        .filter(|c| c.is_running())
+        .count();
+    let total_cnt = node.topology.containers.len();
+    let port_cnt = node.topology.host_ports.len();
+
+    // Apple / GPUI Kit inset segmented pill track
+    let seg_track = container(
+        row![
+            segmented_pill_item(
+                "全景监控大盘",
+                active_tab == WorkspaceTab::Overview,
+                Message::SwitchTab(WorkspaceTab::Overview),
+                pal
+            ),
+            segmented_pill_item(
+                format!("容器与运行服务 ({}/{})", running_cnt, total_cnt),
+                active_tab == WorkspaceTab::Containers,
+                Message::SwitchTab(WorkspaceTab::Containers),
+                pal
+            ),
+            segmented_pill_item(
+                format!("宿主机端口全景 ({})", port_cnt),
+                active_tab == WorkspaceTab::Ports,
+                Message::SwitchTab(WorkspaceTab::Ports),
+                pal
+            ),
+        ]
+        .spacing(4),
+    )
+    .padding(3)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.subtle_row_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let search = styled_text_input(
+        "筛选容器 / 服务类型 / 端口 / 进程...",
+        search_query,
+        Message::SearchFilterChanged,
+        false,
+        pal,
+    )
+    .width(Length::Fixed(280.0));
+
+    row![seg_track, space::horizontal(), search]
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let is_connecting = matches!(node.connection, ConnectionState::Connecting);
+    let accent = if is_connecting {
+        pal.warning
+    } else {
+        pal.destructive
+    };
+
+    let key_summary = if node.config.identity_files.is_empty() {
+        "默认 (~/.ssh/id_ed25519 或 ssh-agent)".to_string()
+    } else {
+        node.config
+            .identity_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let detail = node
+        .connection
+        .detail_message()
+        .unwrap_or("正在建立加密 SSH 会话并启动无侵入只读采样流...");
+
+    let card = container(
+        column![
+            row![
+                text("●").size(16).color(accent),
+                text(format!(
+                    "节点 `{}` 当前无法直连 — {}",
+                    node.config.alias,
+                    node.connection.short_label()
+                ))
+                .size(16.5)
+                .color(pal.fg),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "连接地址: {}@{}:{}",
+                node.config.user, node.config.hostname, node.config.port
+            ))
+            .size(12.5)
+            .color(pal.fg_secondary)
+            .font(MONO_FONT),
+            text(format!("本机私钥: {}", key_summary))
+                .size(12)
+                .color(pal.fg_secondary)
+                .font(MONO_FONT),
+            container(text(detail).size(12.5).color(pal.fg).font(MONO_FONT))
+                .padding(12)
+                .width(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(pal.input_bg)),
+                    border: Border {
+                        color: pal.border,
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            text("异常节点已在独立异步协程中隔离，不影响其他在线服务器的实时曲线采集。若该服务器已废弃，可一键清理其本机私钥与 ~/.ssh/config 连接。")
+                .size(11.5)
+                .color(pal.fg_muted),
+            row![
+                ghost_border_button(
+                    "立即重试连接",
+                    Message::ReconnectClicked(node.config.alias.clone()),
+                    pal.primary,
+                    pal
+                ),
+                space::horizontal(),
+                destructive_filled_button(
+                    "一键删除本机私钥与连接配置",
+                    Message::RequestDeleteServer(node.config.alias.clone()),
+                    pal
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12)
+        .max_width(660.0),
+    )
+    .padding(24)
+    .style(move |_t| glass_card_style(pal));
+
+    container(card)
+        .padding(28)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+fn view_overview_tab<'a>(
+    node: &'a NodeViewState,
+    query: &'a str,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let hw_grid = view_hardware_four_grid(node, pal);
+    let disks_bar = view_disks_strip(node, pal);
+    let services_sec = view_containers_section(node, query, pal);
+    let ports_sec = view_ports_section(node, query, Some(18), pal);
+
+    scrollable(
+        column![hw_grid, disks_bar, services_sec, ports_sec]
+            .spacing(12)
+            .padding(Padding::from([2, 4]))
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn view_containers_only_tab<'a>(
+    node: &'a NodeViewState,
+    query: &'a str,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    scrollable(
+        column![view_containers_section(node, query, pal)]
+            .spacing(12)
+            .padding(Padding::from([2, 4]))
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn view_ports_only_tab<'a>(
+    node: &'a NodeViewState,
+    query: &'a str,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    scrollable(
+        column![view_ports_section(node, query, None, pal)]
+            .spacing(12)
+            .padding(Padding::from([2, 4]))
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn view_hardware_four_grid(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let latest = node.history.latest();
+
+    let (cpu_val, cpu_sub) = if let Some(s) = latest {
+        let cores_preview = if s.cpu_per_core_pct.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = s
+                .cpu_per_core_pct
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, v)| format!("C{}:{:.0}%", i, v))
+                .collect();
+            format!(" · {}", parts.join(" "))
+        };
+        (
+            format!("{:.1}%", s.cpu_total_pct),
+            format!(
+                "Load {:.2} / {:.2} / {:.2}{}",
+                s.load_1, s.load_5, s.load_15, cores_preview
+            ),
+        )
+    } else {
+        ("--%".to_string(), "计算采样差值...".to_string())
+    };
+
+    let (mem_val, mem_sub) = if let Some(s) = latest {
+        (
+            format!(
+                "{} / {} ({:.1}%)",
+                format_bytes(s.mem_used_bytes),
+                format_bytes(s.mem_total_bytes),
+                s.mem_pct()
+            ),
+            format!(
+                "可用 {} · 缓存 {} · Swap {}/{} ({:.0}%)",
+                format_bytes(s.mem_available_bytes),
+                format_bytes(s.mem_cached_bytes),
+                format_bytes(s.swap_used_bytes),
+                format_bytes(s.swap_total_bytes),
+                s.swap_pct()
+            ),
+        )
+    } else {
+        ("--".to_string(), "等待采样...".to_string())
+    };
+
+    let (net_val, net_sub) = if let Some(s) = latest {
+        let if_summary = s
+            .net_interfaces
+            .iter()
+            .take(2)
+            .map(|ni| {
+                format!(
+                    "{} ↓{} ↑{} (总 ↓{} ↑{})",
+                    ni.name,
+                    format_rate_bps(ni.rx_bps),
+                    format_rate_bps(ni.tx_bps),
+                    format_bytes(ni.total_rx_bytes),
+                    format_bytes(ni.total_tx_bytes)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        (
+            format!(
+                "↓ {}   ↑ {}",
+                format_rate_bps(s.net_rx_bps),
+                format_rate_bps(s.net_tx_bps)
+            ),
+            if if_summary.is_empty() {
+                "物理网卡实时上下行速率".to_string()
+            } else {
+                if_summary
+            },
+        )
+    } else {
+        ("↓ 0 B/s  ↑ 0 B/s".to_string(), "等待采样...".to_string())
+    };
+
+    let (disk_val, disk_sub) = if let Some(s) = latest {
+        (
+            format!(
+                "读 {}   写 {}",
+                format_rate_bps(s.disk_read_bps),
+                format_rate_bps(s.disk_write_bps)
+            ),
+            format!(
+                "环形缓冲 {} 点 (近 {:.0} 分钟实时趋势)",
+                node.history.samples.len(),
+                node.history.samples.len() as f32 * 2.0 / 60.0
+            ),
+        )
+    } else {
+        ("读 0 B/s  写 0 B/s".to_string(), "等待采样...".to_string())
+    };
+
+    column![
+        row![
+            chart_card(
+                "CPU 处理器占用",
+                cpu_val,
+                cpu_sub,
+                pal.data_1,
+                &node.history.samples,
+                ChartKind::Cpu,
+                pal
+            ),
+            chart_card(
+                "内存与交换区 (RAM)",
+                mem_val,
+                mem_sub,
+                pal.data_5,
+                &node.history.samples,
+                ChartKind::Memory,
+                pal
+            ),
+        ]
+        .spacing(12)
+        .width(Length::Fill),
+        row![
+            chart_card(
+                "网络实时带宽 (下行 / 上行)",
+                net_val,
+                net_sub,
+                pal.data_3,
+                &node.history.samples,
+                ChartKind::Network,
+                pal
+            ),
+            chart_card(
+                "磁盘块设备 IO 吞吐 (读 / 写)",
+                disk_val,
+                disk_sub,
+                pal.data_4,
+                &node.history.samples,
+                ChartKind::DiskIo,
+                pal
+            ),
+        ]
+        .spacing(12)
+        .width(Length::Fill),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn chart_card<'a>(
+    label: &'static str,
+    big_value: String,
+    subtitle: String,
+    accent: Color,
+    samples: &'a VecDeque<crate::model::HostMetricsSample>,
+    kind: ChartKind,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let chart = canvas(MetricAreaChart {
+        samples,
+        kind,
+        ui_font: UI_FONT,
+        palette: pal,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(106.0));
+
+    container(
+        column![
+            row![
+                text(label).size(12.5).color(pal.fg_secondary),
+                space::horizontal(),
+                text(big_value).size(14).color(accent).font(MONO_FONT),
+            ]
+            .align_y(Alignment::Center),
+            text(subtitle).size(10.5).color(pal.fg_muted),
+            chart,
+        ]
+        .spacing(5),
+    )
+    .padding(13)
+    .width(Length::FillPortion(1))
+    .style(move |_t| glass_card_style(pal))
+    .into()
+}
+
+fn view_disks_strip(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let Some(latest) = node.history.latest() else {
+        return space::horizontal().into();
+    };
+    if latest.disks.is_empty() {
+        return space::horizontal().into();
+    }
+
+    let mut items = Row::new().spacing(12);
+    for d in &latest.disks {
+        let pct = d.used_pct();
+        let bar_color = if pct >= 88.0 {
+            pal.destructive
+        } else if pct >= 75.0 {
+            pal.warning
+        } else {
+            pal.success
+        };
+        items = items.push(
+            container(
+                column![
+                    row![
+                        text(format!("分区 {}", d.mount_point))
+                            .size(12)
+                            .color(pal.fg)
+                            .font(MONO_FONT),
+                        text(format!("({})", d.device)).size(11).color(pal.fg_muted),
+                        space::horizontal(),
+                        text(format!(
+                            "{} / {} ({:.1}% · 可用 {})",
+                            format_bytes(d.used_bytes),
+                            format_bytes(d.total_bytes),
+                            pct,
+                            format_bytes(d.avail_bytes)
+                        ))
+                        .size(11.5)
+                        .color(bar_color)
+                        .font(MONO_FONT),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    mini_bar(pct, bar_color, pal),
+                ]
+                .spacing(5),
+            )
+            .padding([9, 13])
+            .width(Length::FillPortion(1))
+            .style(move |_t| glass_card_style(pal)),
+        );
+    }
+
+    items.width(Length::Fill).into()
+}
+
+fn view_containers_section<'a>(
+    node: &'a NodeViewState,
+    query: &'a str,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let q = query.trim().to_ascii_lowercase();
+    let docker_ver = node
+        .docker
+        .version
+        .as_deref()
+        .map(|v| format!("Docker v{}", v))
+        .unwrap_or_else(|| "Docker Engine".to_string());
+
+    let mut sec_col = column![row![
+        text("容器编排与实时运行服务").size(15).color(pal.fg),
+        tinted_pill(docker_ver, pal.primary, pal),
+        space::horizontal(),
+        text("自动融合 Compose 编排、容器主进程与 Host/映射/内网端口")
+            .size(11)
+            .color(pal.fg_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)]
+    .spacing(10);
+
+    if !node.docker.available {
+        let msg = node
+            .docker
+            .error
+            .as_deref()
+            .unwrap_or("正在通过 SSH direct-streamlocal 隧道接入远端 /var/run/docker.sock ...");
+        sec_col = sec_col.push(
+            container(text(msg).size(12.5).color(pal.warning))
+                .padding(14)
+                .width(Length::Fill)
+                .style(move |_t| glass_card_style(pal)),
+        );
+        return sec_col.into();
+    }
+
+    let mut compose_groups: BTreeMap<String, Vec<&ContainerServiceInfo>> = BTreeMap::new();
+    let mut standalone: Vec<&ContainerServiceInfo> = Vec::new();
+
+    for c in &node.topology.containers {
+        if !q.is_empty() && !matches_container_query(c, &q) {
+            continue;
+        }
+        if let Some(ref proj) = c.compose_project {
+            compose_groups.entry(proj.clone()).or_default().push(c);
+        } else {
+            standalone.push(c);
+        }
+    }
+
+    if compose_groups.is_empty() && standalone.is_empty() {
+        sec_col = sec_col.push(
+            container(
+                text("没有匹配当前筛选关键字的容器或服务")
+                    .size(12.5)
+                    .color(pal.fg_secondary),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(move |_t| glass_card_style(pal)),
+        );
+        return sec_col.into();
+    }
+
+    for (project, group_items) in compose_groups {
+        let running_in_group = group_items.iter().filter(|c| c.is_running()).count();
+        let mut group_col = column![row![
+            text(format!("Compose 项目组: {}", project))
+                .size(13)
+                .color(pal.primary),
+            tinted_pill(
+                format!("{} / {} 运行中", running_in_group, group_items.len()),
+                pal.success,
+                pal
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)]
+        .spacing(7);
+
+        for c in group_items {
+            group_col = group_col.push(view_single_container_row(&node.config.alias, c, pal));
+        }
+
+        sec_col = sec_col.push(
+            container(group_col)
+                .padding(13)
+                .width(Length::Fill)
+                .style(move |_t| glass_card_style(pal)),
+        );
+    }
+
+    if !standalone.is_empty() {
+        let mut stand_col = column![row![
+            text("独立容器服务 (Standalone)")
+                .size(13)
+                .color(pal.data_5),
+            tinted_pill(format!("{} 个容器", standalone.len()), pal.data_5, pal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)]
+        .spacing(7);
+
+        for c in standalone {
+            stand_col = stand_col.push(view_single_container_row(&node.config.alias, c, pal));
+        }
+
+        sec_col = sec_col.push(
+            container(stand_col)
+                .padding(13)
+                .width(Length::Fill)
+                .style(move |_t| glass_card_style(pal)),
+        );
+    }
+
+    sec_col.into()
+}
+
+fn view_single_container_row<'a>(
+    alias: &'a str,
+    c: &'a ContainerServiceInfo,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let state_color = if c.is_running() {
+        pal.success
+    } else if c.state == "restarting" {
+        pal.warning
+    } else {
+        pal.destructive
+    };
+
+    let mut header_row = row![
+        text("●").size(11).color(state_color),
+        text(&c.name).size(13.5).color(pal.fg).font(MONO_FONT),
+        tinted_pill(&c.service_role, pal.primary, pal),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if c.network_mode == "host" {
+        header_row = header_row.push(tinted_pill("Host直通网络", pal.warning, pal));
+    }
+    if let Some(ref h) = c.health {
+        let hc = if h == "healthy" {
+            pal.success
+        } else {
+            pal.destructive
+        };
+        header_row = header_row.push(tinted_pill(format!("健康: {}", h), hc, pal));
+    }
+
+    header_row = header_row.push(space::horizontal());
+    header_row = header_row.push(
+        text(format!(
+            "CPU {:>5.1}%  MEM {}/{} ({:.1}%)  NET ↓{} ↑{}  IO 读{} 写{}",
+            c.cpu_pct,
+            format_bytes(c.mem_usage_bytes),
+            format_bytes(c.mem_limit_bytes),
+            c.mem_pct,
+            format_bytes(c.net_rx_bytes),
+            format_bytes(c.net_tx_bytes),
+            format_bytes(c.blk_read_bytes),
+            format_bytes(c.blk_write_bytes)
+        ))
+        .size(11)
+        .color(pal.fg)
+        .font(MONO_FONT),
+    );
+    header_row = header_row.push(ghost_border_button(
+        "实时日志",
+        Message::OpenContainerLogs {
+            alias: alias.to_string(),
+            container_id: c.id.clone(),
+            container_name: c.name.clone(),
+        },
+        pal.primary,
+        pal,
+    ));
+
+    let proc_preview: String = c.main_process.chars().take(68).collect();
+    let meta_row = row![
+        text(format!("ID: {}", c.short_id))
+            .size(10.5)
+            .color(pal.fg_muted)
+            .font(MONO_FONT),
+        text("·").size(11).color(pal.fg_muted),
+        text(format!("镜像: {}", c.image))
+            .size(11)
+            .color(pal.fg_secondary)
+            .font(MONO_FONT),
+        text("·").size(11).color(pal.fg_muted),
+        text(format!("主进程: {}", proc_preview))
+            .size(11)
+            .color(pal.fg_secondary)
+            .font(MONO_FONT),
+        space::horizontal(),
+        text(&c.status_text).size(11).color(pal.fg_muted),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+
+    let ports_row: Element<'a, Message> = if c.ports.is_empty() {
+        text("无监听/暴露端口 (纯内部 Worker 或主动外连进程)")
+            .size(10.5)
+            .color(pal.fg_muted)
+            .into()
+    } else {
+        let mut prow = Row::new().spacing(6).align_y(Alignment::Center);
+        prow = prow.push(text("关联端口:").size(11).color(pal.fg_muted));
+        for p in c.ports.iter().take(9) {
+            let p_color = exposure_color(p.exposure, pal);
+            prow = prow.push(tinted_pill(
+                format!("{} {}", p.exposure.badge_text(), p.display_mapping()),
+                p_color,
+                pal,
+            ));
+        }
+        if c.ports.len() > 9 {
+            prow = prow.push(
+                text(format!("+{} 个端口", c.ports.len() - 9))
+                    .size(10.5)
+                    .color(pal.fg_muted),
+            );
+        }
+        prow.into()
+    };
+
+    container(column![header_row, meta_row, ports_row].spacing(5))
+        .padding([9, 12])
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 9.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn view_ports_section<'a>(
+    node: &'a NodeViewState,
+    query: &'a str,
+    limit: Option<usize>,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let q = query.trim().to_ascii_lowercase();
+    let filtered: Vec<&PortBindingInfo> = node
+        .topology
+        .host_ports
+        .iter()
+        .filter(|p| q.is_empty() || matches_port_query(p, &q))
+        .collect();
+
+    let pub_cnt = node
+        .topology
+        .host_ports
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.exposure,
+                PortExposureKind::Public | PortExposureKind::HostNetworkPublic
+            )
+        })
+        .count();
+    let loop_cnt = node
+        .topology
+        .host_ports
+        .iter()
+        .filter(|p| p.exposure == PortExposureKind::Loopback)
+        .count();
+    let native_cnt = node.topology.native_services.len();
+
+    let header = row![
+        text("宿主机监听端口与服务归属全景 (ss + cgroup + Docker 融合)")
+            .size(15)
+            .color(pal.fg),
+        tinted_pill(format!("外部可达 {}", pub_cnt), pal.success, pal),
+        tinted_pill(format!("本机回环 {}", loop_cnt), pal.data_1, pal),
+        tinted_pill(format!("宿主机原生 {}", native_cnt), pal.data_5, pal),
+        space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let tbl_header = container(
+        row![
+            text("协议")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fixed(52.0)),
+            text("监听地址:端口")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fixed(180.0)),
+            text("暴露范围")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fixed(92.0)),
+            text("归属载体 (容器 / 宿主机)")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fixed(225.0)),
+            text("监听进程 (PID)")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fixed(170.0)),
+            text("识别运行服务")
+                .size(11)
+                .color(pal.fg_muted)
+                .width(Length::Fill),
+        ]
+        .spacing(8),
+    )
+    .padding([5, 10]);
+
+    let mut rows_col = Column::new().spacing(4);
+    let max_show = limit.unwrap_or(filtered.len());
+
+    for p in filtered.iter().take(max_show) {
+        let exp_col = exposure_color(p.exposure, pal);
+        let owner_text = match &p.owner_container_name {
+            Some(cname) => format!("容器: {}", cname),
+            None => match &p.cgroup_hint {
+                Some(unit) => format!("宿主机 ({})", unit),
+                None => "宿主机原生进程".to_string(),
+            },
+        };
+        let owner_col = if p.owner_container_name.is_some() {
+            pal.primary
+        } else {
+            pal.data_5
+        };
+        let proc_str = match p.pid {
+            Some(pid) => format!("{} ({})", p.process_name, pid),
+            None => p.process_name.clone(),
+        };
+
+        rows_col = rows_col.push(
+            container(
+                row![
+                    text(&p.protocol)
+                        .size(11.5)
+                        .color(pal.fg_secondary)
+                        .font(MONO_FONT)
+                        .width(Length::Fixed(52.0)),
+                    text(format!("{}:{}", p.bind_addr, p.host_port.unwrap_or(0)))
+                        .size(12)
+                        .color(pal.fg)
+                        .font(MONO_FONT)
+                        .width(Length::Fixed(180.0)),
+                    container(tinted_pill(p.exposure.badge_text(), exp_col, pal))
+                        .width(Length::Fixed(92.0)),
+                    text(owner_text)
+                        .size(11.5)
+                        .color(owner_col)
+                        .font(MONO_FONT)
+                        .width(Length::Fixed(225.0)),
+                    text(proc_str)
+                        .size(11.5)
+                        .color(pal.fg_secondary)
+                        .font(MONO_FONT)
+                        .width(Length::Fixed(170.0)),
+                    text(&p.service_hint)
+                        .size(11.5)
+                        .color(pal.fg)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.subtle_row_bg)),
+                border: Border {
+                    color: pal.border,
+                    width: 0.5,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    if filtered.len() > max_show {
+        rows_col = rows_col.push(
+            button(
+                text(format!("展开查看全部 {} 条监听端口记录 ->", filtered.len()))
+                    .size(11.5)
+                    .color(pal.primary),
+            )
+            .on_press(Message::SwitchTab(WorkspaceTab::Ports))
+            .style(move |_t, _s| button::Style {
+                background: None,
+                text_color: pal.primary,
+                ..Default::default()
+            }),
+        );
+    }
+
+    column![
+        header,
+        container(column![tbl_header, rows_col].spacing(4))
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |_t| glass_card_style(pal))
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn view_log_drawer(drawer: &ActiveLogDrawer, pal: GlassPalette) -> Element<'_, Message> {
+    let fq = drawer.filter_query.trim().to_ascii_lowercase();
+    let pause_label = if drawer.paused {
+        "已暂停 (点击恢复)"
+    } else {
+        "暂停滚动"
+    };
+
+    let toolbar = row![
+        text(format!(
+            "容器实时日志流 — {} / {}",
+            drawer.alias, drawer.container_name
+        ))
+        .size(13)
+        .color(pal.primary),
+        tinted_pill(format!("{} 行", drawer.lines.len()), pal.success, pal),
+        space::horizontal(),
+        styled_text_input(
+            "过滤日志关键字...",
+            &drawer.filter_query,
+            Message::LogFilterChanged,
+            false,
+            pal
+        )
+        .width(Length::Fixed(210.0)),
+        ghost_border_button(
+            pause_label,
+            Message::TogglePauseLogs,
+            if drawer.paused {
+                pal.warning
+            } else {
+                pal.primary
+            },
+            pal
+        ),
+        ghost_border_button("清空", Message::ClearLogsView, pal.fg_secondary, pal),
+        ghost_border_button("关闭日志流", Message::CloseContainerLogs, pal.destructive, pal),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut log_col = Column::new().spacing(2).padding([6, 10]);
+    if let Some(ref err) = drawer.status_error {
+        log_col = log_col.push(text(err).size(11.5).color(pal.destructive).font(MONO_FONT));
+    }
+
+    let matching: Vec<&LogEntry> = drawer
+        .lines
+        .iter()
+        .filter(|l| fq.is_empty() || l.text.to_ascii_lowercase().contains(&fq))
+        .collect();
+    let start = matching.len().saturating_sub(300);
+    for entry in &matching[start..] {
+        let line_color = if entry.is_stderr {
+            pal.destructive
+        } else {
+            pal.fg
+        };
+        let prefix = if entry.timestamp.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", entry.timestamp)
+        };
+        log_col = log_col.push(
+            row![
+                text(prefix).size(11).color(pal.fg_muted).font(MONO_FONT),
+                text(&entry.text)
+                    .size(11)
+                    .color(line_color)
+                    .font(MONO_FONT),
+            ]
+            .spacing(2),
+        );
+    }
+
+    container(
+        column![
+            toolbar,
+            glass_divider(pal),
+            scrollable(log_col)
+                .height(Length::Fixed(195.0))
+                .width(Length::Fill),
+        ]
+        .spacing(6),
+    )
+    .padding([10, 14])
+    .width(Length::Fill)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.code_bg)),
+        border: Border {
+            color: pal.primary,
+            width: 1.0,
+            radius: 13.0.into(),
+        },
+        shadow: pal.card_shadow(),
+        ..Default::default()
+    })
+    .into()
+}
+
+// ── Modal / Popover Overlays (GPUI Kit Dialogs & Theme Palette) ──
+
+fn view_overlay_layer<'a>(
+    _state: &'a MonitorApp,
+    overlay: &'a ActiveOverlay,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let dialog_card: Element<'a, Message> = match overlay {
+        ActiveOverlay::AddServer(form) => view_add_server_dialog(form, pal),
+        ActiveOverlay::ConfirmDelete {
+            alias,
+            plan,
+            is_deleting,
+        } => view_delete_confirm_dialog(alias, plan, *is_deleting, pal),
+    };
+
+    let trap_clicks = mouse_area(dialog_card).on_press(Message::NoOp);
+
+    let scrim = container(trap_clicks)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.modal_scrim)),
+            ..Default::default()
+        });
+
+    mouse_area(scrim).on_press(Message::CloseOverlay).into()
+}
+
+fn view_add_server_dialog<'a>(
+    form: &'a AddServerModalState,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let key_preview = preview_generated_key_path(&form.alias);
+
+    let mut col = column![
+        row![
+            text("新建配对服务器 · 一键生成密钥并免密直连")
+                .size(16.5)
+                .color(pal.fg),
+            space::horizontal(),
+            if !form.is_submitting {
+                ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal)
+            } else {
+                space::horizontal().width(1).into()
+            },
+        ]
+        .align_y(Alignment::Center),
+        text("自动在本机生成专属 Ed25519 公私钥对 (0600)，使用一次性密码部署远端 authorized_keys 并写入 ~/.ssh/config。")
+            .size(11.5)
+            .color(pal.fg_muted),
+        glass_divider(pal),
+        labeled_field(
+            "服务器 IP 或域名 *",
+            styled_text_input(
+                "例如 203.0.113.88 或 prod.example.com",
+                &form.hostname,
+                Message::AddFormHostnameChanged,
+                false,
+                pal
+            ),
+            pal
+        ),
+        row![
+            labeled_field(
+                "SSH 端口",
+                styled_text_input("22", &form.port, Message::AddFormPortChanged, false, pal),
+                pal
+            )
+            .width(Length::FillPortion(1)),
+            labeled_field(
+                "登录用户名",
+                styled_text_input("root", &form.user, Message::AddFormUserChanged, false, pal),
+                pal
+            )
+            .width(Length::FillPortion(2)),
+        ]
+        .spacing(12),
+        labeled_field(
+            "服务器一次性登录密码 * (仅驻留内存用于首次推送公钥，用完即焚不落盘)",
+            styled_text_input(
+                "输入 SSH 登录密码...",
+                &form.password,
+                Message::AddFormPasswordChanged,
+                true,
+                pal
+            ),
+            pal
+        ),
+        row![
+            labeled_field(
+                "节点别名 (Host Alias) *",
+                styled_text_input(
+                    "例如 server-200",
+                    &form.alias,
+                    Message::AddFormAliasChanged,
+                    false,
+                    pal
+                ),
+                pal
+            )
+            .width(Length::FillPortion(1)),
+            labeled_field(
+                "备注说明 (选填)",
+                styled_text_input(
+                    "例如 生产业务节点",
+                    &form.comment_note,
+                    Message::AddFormNoteChanged,
+                    false,
+                    pal
+                ),
+                pal
+            )
+            .width(Length::FillPortion(1)),
+        ]
+        .spacing(12),
+        container(
+            row![
+                text("将自动生成专属密钥:").size(11.5).color(pal.fg_muted),
+                text(key_preview)
+                    .size(11.5)
+                    .color(pal.primary)
+                    .font(MONO_FONT),
+                space::horizontal(),
+                tinted_pill("Ed25519 · 0600", pal.success, pal),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }),
+    ]
+    .spacing(11)
+    .width(Length::Fixed(560.0));
+
+    if let Some(ref err) = form.error_text {
+        col = col.push(
+            container(text(err).size(12).color(pal.destructive))
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(with_alpha(pal.destructive, 0.12))),
+                    border: Border {
+                        color: with_alpha(pal.destructive, 0.45),
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    if form.is_submitting {
+        let pct = (form.step as f32 / 4.0 * 100.0).clamp(15.0, 100.0);
+        col = col.push(
+            column![
+                text(&form.progress_text).size(12).color(pal.primary),
+                mini_bar(pct, pal.primary, pal),
+            ]
+            .spacing(5),
+        );
+    } else {
+        col = col.push(
+            row![
+                space::horizontal(),
+                ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal),
+                primary_filled_button(
+                    "一键生成密钥并配对连接",
+                    Message::SubmitProvisionNewServer,
+                    pal,
+                    false
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    container(col)
+        .padding(22)
+        .style(move |_t| modal_dialog_style(pal))
+        .into()
+}
+
+fn view_delete_confirm_dialog<'a>(
+    alias: &'a str,
+    plan_res: &'a Result<DeletionPlan, String>,
+    is_deleting: bool,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let mut col = column![
+        row![
+            text(format!("确认移除服务器 `{}`？", alias))
+                .size(16.5)
+                .color(pal.destructive),
+            space::horizontal(),
+        ]
+        .align_y(Alignment::Center),
+        glass_divider(pal),
+    ]
+    .spacing(11)
+    .width(Length::Fixed(550.0));
+
+    match plan_res {
+        Ok(plan) => {
+            let mut details = column![
+                text(format!(
+                    "• 将从 ~/.ssh/config 移除 `Host {}` (目标 {}) 配置段及 known_hosts 记录",
+                    plan.alias, plan.hostname
+                ))
+                .size(12)
+                .color(pal.fg),
+            ]
+            .spacing(6);
+
+            if !plan.exclusive_keys_to_remove.is_empty() {
+                details = details.push(
+                    text("• 将一并清理本机为此节点独占的密钥文件:")
+                        .size(12)
+                        .color(pal.destructive),
+                );
+                for kp in &plan.exclusive_keys_to_remove {
+                    details = details.push(
+                        text(format!("    {}", kp.display()))
+                            .size(11.5)
+                            .color(pal.fg_secondary)
+                            .font(MONO_FONT),
+                    );
+                }
+            }
+
+            if !plan.protected_shared_keys.is_empty() {
+                for (kp, reason) in &plan.protected_shared_keys {
+                    details = details.push(
+                        text(format!(
+                            "• 共享密钥保护已触发: 保留 {} ({})",
+                            kp.display(),
+                            reason
+                        ))
+                        .size(11.5)
+                        .color(pal.success),
+                    );
+                }
+            }
+
+            if !plan.missing_keys.is_empty() {
+                for kp in &plan.missing_keys {
+                    details = details.push(
+                        text(format!(
+                            "• 配置引用的缺失密钥 {} 本就不在磁盘，将直接清理残留配置",
+                            kp.display()
+                        ))
+                        .size(11.5)
+                        .color(pal.fg_muted),
+                    );
+                }
+            }
+
+            col = col.push(
+                container(details)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(pal.subtle_row_bg)),
+                        border: Border {
+                            color: pal.border,
+                            width: 1.0,
+                            radius: 9.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+
+            col = col.push(
+                text("防误删保障：被移除的配置与专属密钥会自动移入 ~/.ssh/.rs-monitor-trash/ 时间戳备份目录。")
+                    .size(11)
+                    .color(pal.fg_muted),
+            );
+        }
+        Err(err) => {
+            col = col.push(text(err).size(12.5).color(pal.destructive));
+        }
+    }
+
+    if is_deleting {
+        col = col.push(text("正在执行安全清理与备份...").size(12).color(pal.warning));
+    } else {
+        col = col.push(
+            row![
+                space::horizontal(),
+                ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal),
+                destructive_filled_button(
+                    "确认删除私钥与连接",
+                    Message::ConfirmExecuteDeleteServer(alias.to_string()),
+                    pal
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    container(col)
+        .padding(22)
+        .style(move |_t| modal_dialog_style(pal))
+        .into()
+}
+
+// ── Reusable GPUI Kit × Liquid Glass Component Primitives ──
+
+fn labeled_field<'a>(
+    label: &'static str,
+    input: impl Into<Element<'a, Message>>,
+    pal: GlassPalette,
+) -> Column<'a, Message> {
+    column![text(label).size(11.5).color(pal.fg_secondary), input.into()].spacing(4)
+}
+
+fn styled_text_input<'a>(
+    placeholder: &'static str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+    is_secure: bool,
+    pal: GlassPalette,
+) -> iced::widget::TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .secure(is_secure)
+        .padding([7, 11])
+        .size(12.5)
+        .style(move |_t, status| {
+            let border_col = match status {
+                text_input::Status::Focused { .. } => pal.primary,
+                text_input::Status::Hovered => pal.border_specular,
+                _ => pal.border,
+            };
+            text_input::Style {
+                background: Background::Color(pal.input_bg),
+                border: Border {
+                    color: border_col,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                icon: pal.fg_muted,
+                placeholder: pal.fg_muted,
+                value: pal.fg,
+                selection: with_alpha(pal.primary, 0.30),
+            }
+        })
+}
+
+fn primary_filled_button<'a>(
+    label: impl Into<String>,
+    msg: Message,
+    pal: GlassPalette,
+    fill_width: bool,
+) -> Element<'a, Message> {
+    let mut btn = button(
+        container(text(label.into()).size(12.5).color(pal.primary_fg))
+            .center_x(if fill_width {
+                Length::Fill
+            } else {
+                Length::Shrink
+            }),
+    )
+    .padding([7, 14])
+    .on_press(msg)
+    .style(move |_t, status| {
+        let bg = if matches!(status, button::Status::Hovered) {
+            with_alpha(pal.primary, 0.88)
+        } else {
+            pal.primary
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: pal.primary_fg,
+            border: Border {
+                color: pal.border_specular,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    });
+    if fill_width {
+        btn = btn.width(Length::Fill);
+    }
+    btn.into()
+}
+
+fn destructive_filled_button<'a>(
+    label: impl Into<String>,
+    msg: Message,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    button(text(label.into()).size(12.5).color(Color::WHITE))
+        .padding([7, 14])
+        .on_press(msg)
+        .style(move |_t, status| {
+            let bg = if matches!(status, button::Status::Hovered) {
+                with_alpha(pal.destructive, 0.86)
+            } else {
+                pal.destructive
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::WHITE,
+                border: Border {
+                    color: with_alpha(Color::WHITE, 0.25),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn ghost_border_button<'a>(
+    label: impl Into<String>,
+    msg: Message,
+    accent: Color,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    button(text(label.into()).size(11.5).color(accent))
+        .padding([5, 10])
+        .on_press(msg)
+        .style(move |_t, status| {
+            let bg = if matches!(status, button::Status::Hovered) {
+                with_alpha(accent, 0.16)
+            } else {
+                pal.subtle_row_bg
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: accent,
+                border: Border {
+                    color: if matches!(status, button::Status::Hovered) {
+                        with_alpha(accent, 0.55)
+                    } else {
+                        pal.border
+                    },
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn segmented_pill_item<'a>(
+    label: impl Into<String>,
+    active: bool,
+    msg: Message,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    button(text(label.into()).size(12).color(if active {
+        pal.fg
+    } else {
+        pal.fg_secondary
+    }))
+    .padding([5, 13])
+    .on_press(msg)
+    .style(move |_t, status| {
+        let bg = if active {
+            pal.card_bg
+        } else if matches!(status, button::Status::Hovered) {
+            pal.card_hover_bg
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { pal.fg } else { pal.fg_secondary },
+            border: Border {
+                color: if active { pal.primary } else { Color::TRANSPARENT },
+                width: if active { 1.0 } else { 0.0 },
+                radius: 7.5.into(),
+            },
+            shadow: if active {
+                pal.card_shadow()
+            } else {
+                Shadow::default()
+            },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+fn tinted_pill<'a>(
+    label: impl Into<String>,
+    accent: Color,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let fill_a = if pal.is_light { 0.13 } else { 0.16 };
+    container(text(label.into()).size(10.5).color(accent))
+        .padding([2, 8])
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(with_alpha(accent, fill_a))),
+            border: Border {
+                color: with_alpha(accent, 0.42),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn mini_bar<'a>(pct: f32, color: Color, pal: GlassPalette) -> Element<'a, Message> {
+    progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
+        .girth(4.5)
+        .style(move |_t| progress_bar::Style {
+            background: Background::Color(with_alpha(pal.fg_muted, 0.18)),
+            bar: Background::Color(color),
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+        })
+        .into()
+}
+
+fn glass_divider<'a>(pal: GlassPalette) -> Element<'a, Message> {
+    rule::horizontal(1)
+        .style(move |_t| rule::Style {
+            color: pal.border,
+            radius: 0.0.into(),
+            fill_mode: rule::FillMode::Full,
+            snap: true,
+        })
+        .into()
+}
+
+fn glass_card_style(pal: GlassPalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(pal.card_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        shadow: pal.card_shadow(),
+        ..Default::default()
+    }
+}
+
+fn modal_dialog_style(pal: GlassPalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(pal.popover_bg)),
+        border: Border {
+            color: pal.border_specular,
+            width: 1.0,
+            radius: 18.0.into(),
+        },
+        shadow: pal.modal_shadow(),
+        ..Default::default()
+    }
+}
+
+fn exposure_color(exp: PortExposureKind, pal: GlassPalette) -> Color {
+    match exp {
+        PortExposureKind::Public => pal.success,
+        PortExposureKind::HostNetworkPublic => pal.warning,
+        PortExposureKind::Loopback => pal.data_1,
+        PortExposureKind::ContainerInternal => pal.fg_secondary,
+    }
+}
+
+fn matches_container_query(c: &ContainerServiceInfo, q: &str) -> bool {
+    c.name.to_ascii_lowercase().contains(q)
+        || c.image.to_ascii_lowercase().contains(q)
+        || c.service_role.to_ascii_lowercase().contains(q)
+        || c.main_process.to_ascii_lowercase().contains(q)
+        || c.compose_project
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains(q)
+        || c.ports
+            .iter()
+            .any(|p| p.display_mapping().to_ascii_lowercase().contains(q))
+}
+
+fn matches_port_query(p: &PortBindingInfo, q: &str) -> bool {
+    p.display_mapping().to_ascii_lowercase().contains(q)
+        || p.process_name.to_ascii_lowercase().contains(q)
+        || p.service_hint.to_ascii_lowercase().contains(q)
+        || p.owner_container_name
+            .as_deref()
+            .unwrap_or("宿主机")
+            .to_ascii_lowercase()
+            .contains(q)
+}
+
+fn traffic_dot_button<'a>(
+    dot_color: Color,
+    glyph: &'static str,
+    msg: Message,
+) -> Element<'a, Message> {
+    button(
+        container(text(glyph).size(10).line_height(1.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::Fixed(13.0))
+    .height(Length::Fixed(13.0))
+    .on_press(msg)
+    .style(move |_t, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(dot_color)),
+            text_color: if hovered {
+                Color::from_rgba(0.10, 0.10, 0.12, 0.85)
+            } else {
+                Color::TRANSPARENT
+            },
+            border: Border {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                width: 0.8,
+                radius: 99.0.into(),
+            },
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+fn resize_zone<'a>(
+    w: Length,
+    h: Length,
+    dir: window::Direction,
+    cursor_icon: mouse::Interaction,
+) -> Element<'a, Message> {
+    mouse_area(space::horizontal().width(w).height(h))
+        .interaction(cursor_icon)
+        .on_press(Message::StartWindowResize(dir))
+        .into()
+}
+
+fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
+    let edge = 6.0;
+    let corner = 14.0;
+
+    let top_strip = row![
+        resize_zone(
+            Length::Fixed(corner),
+            Length::Fixed(edge),
+            window::Direction::NorthWest,
+            mouse::Interaction::ResizingDiagonallyDown
+        ),
+        resize_zone(
+            Length::Fill,
+            Length::Fixed(edge),
+            window::Direction::North,
+            mouse::Interaction::ResizingVertically
+        ),
+        resize_zone(
+            Length::Fixed(corner),
+            Length::Fixed(edge),
+            window::Direction::NorthEast,
+            mouse::Interaction::ResizingDiagonallyUp
+        ),
+    ]
+    .width(Length::Fill);
+
+    let mid_strip = row![
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fill,
+            window::Direction::West,
+            mouse::Interaction::ResizingHorizontally
+        ),
+        space::horizontal().width(Length::Fill).height(Length::Fill),
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fill,
+            window::Direction::East,
+            mouse::Interaction::ResizingHorizontally
+        ),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let bottom_strip = row![
+        resize_zone(
+            Length::Fixed(corner),
+            Length::Fixed(edge),
+            window::Direction::SouthWest,
+            mouse::Interaction::ResizingDiagonallyUp
+        ),
+        resize_zone(
+            Length::Fill,
+            Length::Fixed(edge),
+            window::Direction::South,
+            mouse::Interaction::ResizingVertically
+        ),
+        resize_zone(
+            Length::Fixed(corner),
+            Length::Fixed(edge),
+            window::Direction::SouthEast,
+            mouse::Interaction::ResizingDiagonallyDown
+        ),
+    ]
+    .width(Length::Fill);
+
+    column![top_strip, mid_strip, bottom_strip]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}

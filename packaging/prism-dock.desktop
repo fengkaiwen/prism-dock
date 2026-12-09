@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PrismDock
+GenericName=Server & Docker Monitor
+Comment=Agentless SSH multi-server hardware, Docker container & port monitor
+Comment[zh_CN]=无侵入 SSH 多服务器硬件、容器与端口实时监控面板
+Exec=/usr/bin/prism-dock
+Icon=prism-dock
+Terminal=false
+Categories=System;Monitor;Network;
+StartupWMClass=prism-dock
+Keywords=ssh;docker;server;monitor;devops;

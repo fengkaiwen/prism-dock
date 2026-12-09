@@ -1,0 +1,390 @@
+use crate::ssh_manage::ProvisionRequest;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+pub const MAX_HISTORY_POINTS: usize = 900; // ~30 minutes @ 2s interval
+pub const MAX_LOG_LINES: usize = 1500;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub alias: String,
+    pub hostname: String,
+    pub port: u16,
+    pub user: String,
+    pub identity_files: Vec<PathBuf>,
+    pub identities_only: bool,
+    pub comment_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Online {
+        rtt_ms: u32,
+        connected_at: String,
+    },
+    MissingKey {
+        missing_path: String,
+    },
+    AuthFailed {
+        detail: String,
+    },
+    Timeout {
+        detail: String,
+    },
+    Offline {
+        detail: String,
+    },
+}
+
+impl ConnectionState {
+    pub fn is_online(&self) -> bool {
+        matches!(self, ConnectionState::Online { .. })
+    }
+
+    pub fn short_label(&self) -> String {
+        match self {
+            ConnectionState::Connecting => "连接中...".to_string(),
+            ConnectionState::Online { rtt_ms, .. } => format!("在线 · {}ms", rtt_ms),
+            ConnectionState::MissingKey { .. } => "密钥缺失".to_string(),
+            ConnectionState::AuthFailed { .. } => "认证失败".to_string(),
+            ConnectionState::Timeout { .. } => "连接超时".to_string(),
+            ConnectionState::Offline { .. } => "离线/异常".to_string(),
+        }
+    }
+
+    pub fn detail_message(&self) -> Option<&str> {
+        match self {
+            ConnectionState::Connecting | ConnectionState::Online { .. } => None,
+            ConnectionState::MissingKey { missing_path } => Some(missing_path.as_str()),
+            ConnectionState::AuthFailed { detail }
+            | ConnectionState::Timeout { detail }
+            | ConnectionState::Offline { detail } => Some(detail.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemInfo {
+    pub hostname: String,
+    pub os_name: String,
+    pub kernel: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub cpu_cores: usize,
+    pub uptime_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetIfSample {
+    pub name: String,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskMountInfo {
+    pub device: String,
+    pub mount_point: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+impl DiskMountInfo {
+    pub fn used_pct(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes as f64 / self.total_bytes as f64 * 100.0) as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostMetricsSample {
+    pub time_label: String,
+    pub cpu_total_pct: f32,
+    pub cpu_per_core_pct: Vec<f32>,
+    pub load_1: f32,
+    pub load_5: f32,
+    pub load_15: f32,
+    pub mem_total_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub mem_cached_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+    pub net_interfaces: Vec<NetIfSample>,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
+    pub disks: Vec<DiskMountInfo>,
+}
+
+impl HostMetricsSample {
+    pub fn mem_pct(&self) -> f32 {
+        if self.mem_total_bytes == 0 {
+            0.0
+        } else {
+            (self.mem_used_bytes as f64 / self.mem_total_bytes as f64 * 100.0) as f32
+        }
+    }
+
+    pub fn swap_pct(&self) -> f32 {
+        if self.swap_total_bytes == 0 {
+            0.0
+        } else {
+            (self.swap_used_bytes as f64 / self.swap_total_bytes as f64 * 100.0) as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MetricsHistory {
+    pub samples: VecDeque<HostMetricsSample>,
+    pub generation: u64,
+}
+
+impl MetricsHistory {
+    pub fn push(&mut self, sample: HostMetricsSample) {
+        if self.samples.len() >= MAX_HISTORY_POINTS {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn latest(&self) -> Option<&HostMetricsSample> {
+        self.samples.back()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PortExposureKind {
+    /// 0.0.0.0 / :: mapped or host-exposed port reachable externally
+    Public,
+    /// Container using `network_mode: host` directly listening on host public/wildcard IP
+    HostNetworkPublic,
+    /// Bound only to 127.0.0.1 / ::1 loopback
+    Loopback,
+    /// Exposed only within Docker bridge / Compose internal network
+    ContainerInternal,
+}
+
+impl PortExposureKind {
+    pub fn badge_text(&self) -> &'static str {
+        match self {
+            PortExposureKind::Public => "公网映射",
+            PortExposureKind::HostNetworkPublic => "Host直出",
+            PortExposureKind::Loopback => "本机回环",
+            PortExposureKind::ContainerInternal => "容器内网",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PortBindingInfo {
+    pub protocol: String,
+    pub bind_addr: String,
+    pub host_port: Option<u16>,
+    pub container_port: Option<u16>,
+    pub exposure: PortExposureKind,
+    pub process_name: String,
+    pub pid: Option<u32>,
+    pub owner_container_id: Option<String>,
+    pub owner_container_name: Option<String>,
+    pub cgroup_hint: Option<String>,
+    pub service_hint: String,
+}
+
+impl PortBindingInfo {
+    pub fn display_mapping(&self) -> String {
+        match (self.host_port, self.container_port) {
+            (Some(hp), Some(cp)) if hp != cp => {
+                format!("{}:{} -> {}/{}", self.bind_addr, hp, cp, self.protocol)
+            }
+            (Some(hp), Some(_)) => {
+                format!("{}:{}/{}", self.bind_addr, hp, self.protocol)
+            }
+            (Some(hp), None) => {
+                format!("{}:{}/{}", self.bind_addr, hp, self.protocol)
+            }
+            (None, Some(cp)) => {
+                format!("internal:{}/{}", cp, self.protocol)
+            }
+            (None, None) => self.protocol.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainerServiceInfo {
+    pub id: String,
+    pub short_id: String,
+    pub name: String,
+    pub image: String,
+    pub compose_project: Option<String>,
+    pub compose_service: Option<String>,
+    pub state: String,
+    pub status_text: String,
+    pub health: Option<String>,
+    pub network_mode: String,
+    pub root_pid: Option<u32>,
+    pub service_role: String,
+    pub main_process: String,
+    pub cpu_pct: f32,
+    pub mem_usage_bytes: u64,
+    pub mem_limit_bytes: u64,
+    pub mem_pct: f32,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub blk_read_bytes: u64,
+    pub blk_write_bytes: u64,
+    pub ports: Vec<PortBindingInfo>,
+}
+
+impl ContainerServiceInfo {
+    pub fn is_running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("running")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DockerSnapshot {
+    pub available: bool,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub containers: Vec<ContainerServiceInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawHostListeningSocket {
+    pub protocol: String,
+    pub bind_addr: String,
+    pub port: u16,
+    pub pid: Option<u32>,
+    pub process_name: String,
+    pub cgroup_container_id: Option<String>,
+    pub systemd_unit: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub is_stderr: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackendCommand {
+    ReloadSshConfig,
+    ReconnectNode {
+        alias: String,
+    },
+    StartContainerLogs {
+        alias: String,
+        container_id: String,
+        container_name: String,
+    },
+    StopContainerLogs,
+    ProvisionNewServer(ProvisionRequest),
+    DeleteServer {
+        alias: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    Ready(tokio::sync::mpsc::UnboundedSender<BackendCommand>),
+    ServersDiscovered(Vec<ServerConfig>),
+    NodeConnectionChanged {
+        alias: String,
+        state: ConnectionState,
+    },
+    NodeHostUpdated {
+        alias: String,
+        sys_info: SystemInfo,
+        metrics: HostMetricsSample,
+        raw_sockets: Vec<RawHostListeningSocket>,
+    },
+    NodeDockerUpdated {
+        alias: String,
+        docker: DockerSnapshot,
+    },
+    ContainerLogBatch {
+        alias: String,
+        container_id: String,
+        lines: Vec<LogEntry>,
+    },
+    ContainerLogError {
+        alias: String,
+        container_id: String,
+        error: String,
+    },
+    ProvisionProgress {
+        step: u8,
+        detail: String,
+    },
+    ProvisionFinished {
+        result: Result<String, String>,
+    },
+    ServerDeleted {
+        alias: String,
+        result: Result<String, String>,
+    },
+    TrayShowWindow,
+    TrayToggleWindow,
+    TrayExitRequested,
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_rate_bps(bps: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    if bps >= GB {
+        format!("{:.2} GB/s", bps / GB)
+    } else if bps >= MB {
+        format!("{:.2} MB/s", bps / MB)
+    } else if bps >= KB {
+        format!("{:.1} KB/s", bps / KB)
+    } else {
+        format!("{:.0} B/s", bps.max(0.0))
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{}天 {}小时 {}分", days, hours, mins)
+    } else if hours > 0 {
+        format!("{}小时 {}分", hours, mins)
+    } else {
+        format!("{}分钟", mins)
+    }
+}
