@@ -197,7 +197,8 @@ pub struct MonitorApp {
 fn build_transparent_window_settings() -> window::Settings {
     let mut s = window::Settings::default();
     s.size = Size::new(1440.0, 900.0);
-    s.min_size = Some(Size::new(1040.0, 660.0));
+    s.min_size = Some(Size::new(760.0, 480.0));
+    s.resizable = true;
     s.decorations = false;
     s.transparent = true;
     s.blur = true;
@@ -260,7 +261,14 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::NoOp => Task::none(),
         Message::WindowOpened(id) => {
             state.main_window = Some(id);
-            Task::none()
+            #[cfg(target_os = "windows")]
+            {
+                win32_frameless::attach_resize_hook(id)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Task::none()
+            }
         }
         Message::WindowCloseRequested(id) => {
             if state.main_window == Some(id) {
@@ -270,14 +278,28 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         }
         Message::StartWindowDrag => {
             if let Some(id) = state.main_window {
-                window::drag(id)
+                #[cfg(target_os = "windows")]
+                {
+                    win32_frameless::start_drag(id)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    window::drag(id)
+                }
             } else {
                 Task::none()
             }
         }
         Message::StartWindowResize(dir) => {
             if let Some(id) = state.main_window {
-                window::drag_resize(id, dir)
+                #[cfg(target_os = "windows")]
+                {
+                    win32_frameless::start_resize(id, dir)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    window::drag_resize(id, dir)
+                }
             } else {
                 Task::none()
             }
@@ -778,21 +800,39 @@ pub fn view(state: &MonitorApp, _window: window::Id) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    // Z2: Frameless 8-direction invisible perimeter resize handles (6px border)
-    let resize_frame = view_frameless_resize_borders();
+    // Z2: Frameless 8-direction invisible perimeter resize handles
+    // (On Windows, native Win32 WM_NCHITTEST subclassing handles all 8 edges & corners at the
+    //  OS level and automatically suppresses resize cursors while the window is maximized.)
+    let use_widget_resize_frame = !cfg!(target_os = "windows");
 
     // Z3: Conditional frosted modal / popover overlay
-    if let Some(ref overlay) = state.overlay {
-        let modal_layer = view_overlay_layer(state, overlay, pal);
-        stack![backdrop, main_islands, resize_frame, modal_layer]
+    match (&state.overlay, use_widget_resize_frame) {
+        (Some(overlay), true) => {
+            let resize_frame = view_frameless_resize_borders();
+            let modal_layer = view_overlay_layer(state, overlay, pal);
+            stack![backdrop, main_islands, resize_frame, modal_layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
+        (Some(overlay), false) => {
+            let modal_layer = view_overlay_layer(state, overlay, pal);
+            stack![backdrop, main_islands, modal_layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
+        (None, true) => {
+            let resize_frame = view_frameless_resize_borders();
+            stack![backdrop, main_islands, resize_frame]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
+        (None, false) => stack![backdrop, main_islands]
             .width(Length::Fill)
             .height(Length::Fill)
-            .into()
-    } else {
-        stack![backdrop, main_islands, resize_frame]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .into(),
     }
 }
 
@@ -2897,12 +2937,13 @@ fn resize_zone<'a>(
 }
 
 fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
-    let edge = 6.0;
-    let corner = 14.0;
+    let edge = 8.0;
+    let corner_box = 16.0;
+    let side_corner_ext = corner_box - edge;
 
     let top_strip = row![
         resize_zone(
-            Length::Fixed(corner),
+            Length::Fixed(corner_box),
             Length::Fixed(edge),
             window::Direction::NorthWest,
             mouse::Interaction::ResizingDiagonallyDown
@@ -2914,7 +2955,7 @@ fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
             mouse::Interaction::ResizingVertically
         ),
         resize_zone(
-            Length::Fixed(corner),
+            Length::Fixed(corner_box),
             Length::Fixed(edge),
             window::Direction::NorthEast,
             mouse::Interaction::ResizingDiagonallyUp
@@ -2922,27 +2963,61 @@ fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
     ]
     .width(Length::Fill);
 
-    let mid_strip = row![
+    let left_strip = column![
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fixed(side_corner_ext),
+            window::Direction::NorthWest,
+            mouse::Interaction::ResizingDiagonallyDown
+        ),
         resize_zone(
             Length::Fixed(edge),
             Length::Fill,
             window::Direction::West,
             mouse::Interaction::ResizingHorizontally
         ),
-        space::horizontal().width(Length::Fill).height(Length::Fill),
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fixed(side_corner_ext),
+            window::Direction::SouthWest,
+            mouse::Interaction::ResizingDiagonallyUp
+        ),
+    ]
+    .height(Length::Fill);
+
+    let right_strip = column![
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fixed(side_corner_ext),
+            window::Direction::NorthEast,
+            mouse::Interaction::ResizingDiagonallyUp
+        ),
         resize_zone(
             Length::Fixed(edge),
             Length::Fill,
             window::Direction::East,
             mouse::Interaction::ResizingHorizontally
         ),
+        resize_zone(
+            Length::Fixed(edge),
+            Length::Fixed(side_corner_ext),
+            window::Direction::SouthEast,
+            mouse::Interaction::ResizingDiagonallyDown
+        ),
+    ]
+    .height(Length::Fill);
+
+    let mid_strip = row![
+        left_strip,
+        space::horizontal().width(Length::Fill).height(Length::Fill),
+        right_strip,
     ]
     .width(Length::Fill)
     .height(Length::Fill);
 
     let bottom_strip = row![
         resize_zone(
-            Length::Fixed(corner),
+            Length::Fixed(corner_box),
             Length::Fixed(edge),
             window::Direction::SouthWest,
             mouse::Interaction::ResizingDiagonallyUp
@@ -2954,7 +3029,7 @@ fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
             mouse::Interaction::ResizingVertically
         ),
         resize_zone(
-            Length::Fixed(corner),
+            Length::Fixed(corner_box),
             Length::Fixed(edge),
             window::Direction::SouthEast,
             mouse::Interaction::ResizingDiagonallyDown
@@ -2966,4 +3041,257 @@ fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(target_os = "windows")]
+mod win32_frameless {
+    use iced::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use iced::{window, Task};
+
+    const SUBCLASS_ID: usize = 0x5052_4953; // "PRIS"
+
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+
+    const HTCLIENT: isize = 1;
+    const HTLEFT: isize = 10;
+    const HTRIGHT: isize = 11;
+    const HTTOP: isize = 12;
+    const HTTOPLEFT: isize = 13;
+    const HTTOPRIGHT: isize = 14;
+    const HTBOTTOM: isize = 15;
+    const HTBOTTOMLEFT: isize = 16;
+    const HTBOTTOMRIGHT: isize = 17;
+
+    const SC_SIZE: usize = 0xF000;
+    const SC_MOVE_CAPTION: usize = 0xF012; // SC_MOVE (0xF010) | HTCAPTION (0x0002)
+
+    const WMSZ_LEFT: usize = 1;
+    const WMSZ_RIGHT: usize = 2;
+    const WMSZ_TOP: usize = 3;
+    const WMSZ_TOPLEFT: usize = 4;
+    const WMSZ_TOPRIGHT: usize = 5;
+    const WMSZ_BOTTOM: usize = 6;
+    const WMSZ_BOTTOMLEFT: usize = 7;
+    const WMSZ_BOTTOMRIGHT: usize = 8;
+
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const SM_SWAPBUTTON: i32 = 23;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    type SubclassProc = Option<
+        unsafe extern "system" fn(
+            hwnd: isize,
+            u_msg: u32,
+            w_param: usize,
+            l_param: isize,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> isize,
+    >;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: SubclassProc,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn DefSubclassProc(hwnd: isize, u_msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn RemoveWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: SubclassProc,
+            u_id_subclass: usize,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
+        fn IsZoomed(hwnd: isize) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn ReleaseCapture() -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+
+    fn extract_hwnd(win: &dyn window::Window) -> Option<isize> {
+        let handle = win.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn scale_by_dpi(logical_px: i32, dpi: u32) -> i32 {
+        let d = if dpi == 0 { 96 } else { dpi as i32 };
+        (logical_px * d + 48) / 96
+    }
+
+    #[inline]
+    unsafe fn is_primary_mouse_down() -> bool {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    }
+
+    unsafe extern "system" fn frameless_subclass_proc(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        _u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        if u_msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(frameless_subclass_proc), SUBCLASS_ID);
+            return DefSubclassProc(hwnd, u_msg, w_param, l_param);
+        }
+
+        if u_msg == WM_NCHITTEST {
+            let hit = DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            if hit != HTCLIENT || IsZoomed(hwnd) != 0 {
+                return hit;
+            }
+
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return hit;
+            }
+
+            let cursor_x = (l_param & 0xFFFF) as i16 as i32;
+            let cursor_y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+
+            let x = cursor_x - rect.left;
+            let y = cursor_y - rect.top;
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+
+            if w <= 0 || h <= 0 || x < 0 || y < 0 || x >= w || y >= h {
+                return hit;
+            }
+
+            let dpi = GetDpiForWindow(hwnd);
+            // Outer island layout has a 12px margin and 18px rounded window corners;
+            // top-left traffic lights start at (26, 26). A 9px straight-edge grip and
+            // 18px corner box cover the visible rounded glass rim without overlapping controls.
+            let edge = scale_by_dpi(9, dpi);
+            let corner_box = scale_by_dpi(18, dpi);
+            let corner_span = scale_by_dpi(22, dpi);
+
+            let top_left = (x < corner_box && y < corner_box)
+                || (x < edge && y < corner_span)
+                || (y < edge && x < corner_span);
+            if top_left {
+                return HTTOPLEFT;
+            }
+
+            let top_right = (x >= w - corner_box && y < corner_box)
+                || (x >= w - edge && y < corner_span)
+                || (y < edge && x >= w - corner_span);
+            if top_right {
+                return HTTOPRIGHT;
+            }
+
+            let bottom_left = (x < corner_box && y >= h - corner_box)
+                || (x < edge && y >= h - corner_span)
+                || (y >= h - edge && x < corner_span);
+            if bottom_left {
+                return HTBOTTOMLEFT;
+            }
+
+            let bottom_right = (x >= w - corner_box && y >= h - corner_box)
+                || (x >= w - edge && y >= h - corner_span)
+                || (y >= h - edge && x >= w - corner_span);
+            if bottom_right {
+                return HTBOTTOMRIGHT;
+            }
+
+            if y < edge {
+                return HTTOP;
+            }
+            if y >= h - edge {
+                return HTBOTTOM;
+            }
+            if x < edge {
+                return HTLEFT;
+            }
+            if x >= w - edge {
+                return HTRIGHT;
+            }
+
+            return hit;
+        }
+
+        DefSubclassProc(hwnd, u_msg, w_param, l_param)
+    }
+
+    pub fn attach_resize_hook<M: Send + 'static>(id: window::Id) -> Task<M> {
+        window::run(id, |win| {
+            if let Some(hwnd) = extract_hwnd(win) {
+                unsafe {
+                    if SetWindowSubclass(hwnd, Some(frameless_subclass_proc), SUBCLASS_ID, 0) == 0
+                    {
+                        tracing::warn!("Failed to install Win32 frameless resize subclass");
+                    }
+                }
+            }
+        })
+        .discard()
+    }
+
+    pub fn start_drag<M: Send + 'static>(id: window::Id) -> Task<M> {
+        window::run(id, |win| {
+            if let Some(hwnd) = extract_hwnd(win) {
+                unsafe {
+                    if is_primary_mouse_down() {
+                        let _ = ReleaseCapture();
+                        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE_CAPTION, 0);
+                    }
+                }
+            }
+        })
+        .discard()
+    }
+
+    pub fn start_resize<M: Send + 'static>(id: window::Id, dir: window::Direction) -> Task<M> {
+        let wmsz = match dir {
+            window::Direction::West => WMSZ_LEFT,
+            window::Direction::East => WMSZ_RIGHT,
+            window::Direction::North => WMSZ_TOP,
+            window::Direction::NorthWest => WMSZ_TOPLEFT,
+            window::Direction::NorthEast => WMSZ_TOPRIGHT,
+            window::Direction::South => WMSZ_BOTTOM,
+            window::Direction::SouthWest => WMSZ_BOTTOMLEFT,
+            window::Direction::SouthEast => WMSZ_BOTTOMRIGHT,
+        };
+        window::run(id, move |win| {
+            if let Some(hwnd) = extract_hwnd(win) {
+                unsafe {
+                    if IsZoomed(hwnd) == 0 && is_primary_mouse_down() {
+                        let _ = ReleaseCapture();
+                        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_SIZE + wmsz, 0);
+                    }
+                }
+            }
+        })
+        .discard()
+    }
 }

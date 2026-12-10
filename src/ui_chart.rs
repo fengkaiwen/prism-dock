@@ -29,6 +29,18 @@ impl<Message> canvas::Program<Message> for LiquidGlassBackdrop {
             return vec![frame.into_geometry()];
         }
 
+        // On Windows DirectComposition transparent surfaces, alpha == 0 pixels at the
+        // outermost 1px rim and rounded-corner exterior can pass mouse hit-testing through
+        // to the desktop instead of delivering WM_NCHITTEST to our HWND. Painting a
+        // nearly-imperceptible non-zero alpha base ensures reliable perimeter resize grabs
+        // while preserving the clean rounded Liquid Glass visual silhouette.
+        #[cfg(target_os = "windows")]
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.006),
+        );
+
         // 1. Translucent frosted rounded window base over true transparent Wayland surface
         let outer_rect = Path::rounded_rectangle(
             Point::new(1.0, 1.0),
