@@ -72,6 +72,15 @@
    - 基于纯 Rust `iced 0.14` GPU 硬件加速（Vulkan / Metal / DX12）渲染，支持无边框 `18px` 大圆角真透明窗口、macOS 红黄绿交通灯控制、顶栏拖拽与八向边缘缩放。
    - 采用克制精致的 **`macOS Classic` 原生亮色 / 暗色双模式** 与 **液态玻璃透光度实时滑条（42%–98%）**，支持关闭窗口最小化常驻系统托盘。
 
+6. **GPU 加速卡监控（同样零部署）**
+   - 远端有 `nvidia-smi` 即自动采集 NVIDIA GPU 利用率 / 显存 / 温度 / 功耗 / 风扇，并把 GPU 计算进程关联到所属 Docker 容器；AMD 显卡直接读取 `amdgpu` sysfs。
+
+7. **自然语言运维助手（自带 API Key）**
+   - 顶栏「✦ 运维助手」打开右侧对话面板，用中文描述即可查询状态、管理容器 / systemd 服务、新建 / 删除服务器、执行任意 shell 命令。
+   - 基于开源 Rust 框架 [`rig`](https://github.com/0xPlaygrounds/rig)，走 OpenAI 兼容接口：内置 DeepSeek / 通义千问 / Kimi / 智谱 GLM / OpenAI / Ollama 预设，也可自定义 Base URL 与模型（需支持 function calling）；API Key 存入系统凭据库，可配置 HTTP 代理。
+   - **权限分级**：只读查询自动执行；重启 / 停止容器与服务、删除服务器、任意命令**逐条弹确认卡**，`rm -rf` / `mkfs` / `dd` / 关机等高危命令标红并需二次确认；命令以远端 `timeout` 保护执行，超时或点「停止」会终止远端进程组。
+   - **隐私**：添加服务器时密码只在本地弹窗输入，永不发送给模型；工具输出发送前自动打码私钥 / 密码 / Token / AccessKey；所有工具调用记录在本地 `agent_audit.jsonl`（与 `ui_prefs.json` 同目录）。
+
 ---
 
 ## 🌍 Key Features (English)
@@ -82,6 +91,8 @@
 - **3-Way Port–Container–Service Correlation**: Correlates host listening sockets (`ss`) + `cgroup` container IDs + Docker `Inspect/Top` processes to uncover ports bound by `network_mode: host` containers, group Docker Compose stacks, and distinguish **Public**, **Host-Direct**, **Loopback**, **Bridge-Internal**, and **Native Host Services**.
 - **1-Click SSH Key Pairing & Safe Removal**: Built-in `Ed25519` keypair generator + one-time password bootstrap (`authorized_keys` deployment with immediate in-memory password scrubbing), plus shared-key-aware node removal backed by `~/.ssh/.rs-monitor-trash/`.
 - **Frameless Apple Liquid Glass UI**: Native `macOS Classic` Light/Dark mode toggle, adjustable glass translucency slider, 30-minute interactive crosshair telemetry area charts, and native system tray integration across Windows, macOS, and Linux.
+- **GPU Monitoring**: NVIDIA via `nvidia-smi` (with per-process container attribution) and AMD via `amdgpu` sysfs, still agentless.
+- **Natural-Language Ops Assistant (bring your own key)**: Built on the open-source [`rig`](https://github.com/0xPlaygrounds/rig) framework against any OpenAI-compatible endpoint (DeepSeek, Qwen, Kimi, GLM, OpenAI, Ollama, custom). Read-only queries run automatically; every state-changing action and arbitrary shell command requires an explicit click (high-risk commands need a second confirmation), runs under a remote `timeout` guard, and is logged to a local redacted audit file. Secrets are masked before tool output reaches the model; server passwords never do.
 
 ---
 
