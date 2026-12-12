@@ -1,5 +1,7 @@
 //! Natural-language ops agent: tools, remote execution, safety and runtime.
 
+pub mod audit;
+pub mod config;
 pub mod exec;
 pub mod redact;
 pub mod risk;
