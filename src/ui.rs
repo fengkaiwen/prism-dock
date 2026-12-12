@@ -1074,6 +1074,33 @@ fn view_sidebar_node_card<'a>(
                     ],
                     mini_bar(cpu, pal.data_1, pal),
                     mini_bar(mem, pal.data_5, pal),
+                ]
+                .spacing(3),
+            );
+
+            if let Some(gpu) = latest.gpu_avg_util_pct() {
+                let vram = latest.gpu_mem_pct().unwrap_or(0.0);
+                card_col = card_col.push(
+                    column![
+                        row![
+                            text(format!("GPU {:>4.1}%", gpu))
+                                .size(10.5)
+                                .color(pal.data_2)
+                                .font(MONO_FONT),
+                            space::horizontal(),
+                            text(format!("显存 {:>4.1}%", vram))
+                                .size(10.5)
+                                .color(pal.data_5)
+                                .font(MONO_FONT),
+                        ],
+                        mini_bar(gpu, pal.data_2, pal),
+                    ]
+                    .spacing(3),
+                );
+            }
+
+            card_col = card_col.push(
+                column![
                     row![
                         text(format!("容器 {} 运行", running_c))
                             .size(10.5)
@@ -1481,11 +1508,12 @@ fn view_overview_tab<'a>(
 ) -> Element<'a, Message> {
     let hw_grid = view_hardware_four_grid(node, pal);
     let disks_bar = view_disks_strip(node, pal);
+    let gpu_sec = view_gpu_section(node, pal);
     let services_sec = view_containers_section(node, query, pal);
     let ports_sec = view_ports_section(node, query, Some(18), pal);
 
     scrollable(
-        column![hw_grid, disks_bar, services_sec, ports_sec]
+        column![hw_grid, disks_bar, gpu_sec, services_sec, ports_sec]
             .spacing(12)
             .padding(Padding::from([2, 4]))
             .width(Length::Fill),
@@ -1673,7 +1701,7 @@ fn view_hardware_four_grid(node: &NodeViewState, pal: GlassPalette) -> Element<'
 }
 
 fn chart_card<'a>(
-    label: &'static str,
+    label: impl Into<String>,
     big_value: String,
     subtitle: String,
     accent: Color,
@@ -1693,7 +1721,7 @@ fn chart_card<'a>(
     container(
         column![
             row![
-                text(label).size(12.5).color(pal.fg_secondary),
+                text(label.into()).size(12.5).color(pal.fg_secondary),
                 space::horizontal(),
                 text(big_value).size(14).color(accent).font(MONO_FONT),
             ]
@@ -1761,6 +1789,178 @@ fn view_disks_strip(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
     }
 
     items.width(Length::Fill).into()
+}
+
+fn view_gpu_section(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let Some(latest) = node.history.latest() else {
+        return space::horizontal().into();
+    };
+    if latest.gpus.is_empty() {
+        return space::horizontal().into();
+    }
+
+    let vendor = latest.gpus[0].vendor;
+    let mut sec_col = column![row![
+        text("GPU 加速卡").size(15).color(pal.fg),
+        tinted_pill(
+            format!("{} × {}", vendor, latest.gpus.len()),
+            pal.data_2,
+            pal
+        ),
+        space::horizontal(),
+        text(if vendor == "NVIDIA" {
+            "nvidia-smi 无侵入采样 · 进程自动关联容器"
+        } else {
+            "amdgpu sysfs 无侵入采样"
+        })
+        .size(11)
+        .color(pal.fg_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)]
+    .spacing(10);
+
+    let opt_fmt = |v: Option<f32>, unit: &str| -> Option<String> {
+        v.map(|x| format!("{:.0}{}", x, unit))
+    };
+
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
+    for (pos, g) in latest.gpus.iter().enumerate() {
+        let big = g
+            .util_pct
+            .map(|v| format!("{:.0}%", v))
+            .unwrap_or_else(|| "N/A".to_string());
+        let mut parts = vec![format!(
+            "显存 {} / {} ({:.1}%)",
+            format_bytes(g.mem_used_bytes),
+            format_bytes(g.mem_total_bytes),
+            g.mem_pct()
+        )];
+        if let Some(t) = opt_fmt(g.temp_c, "°C") {
+            parts.push(t);
+        }
+        if let Some(mu) = opt_fmt(g.mem_util_pct, "%") {
+            parts.push(format!("显存带宽 {}", mu));
+        }
+        match (g.power_w, g.power_limit_w) {
+            (Some(p), Some(l)) => parts.push(format!("{:.0} / {:.0} W", p, l)),
+            (Some(p), None) => parts.push(format!("{:.0} W", p)),
+            _ => {}
+        }
+        if let Some(f) = opt_fmt(g.fan_pct, "%") {
+            parts.push(format!("风扇 {}", f));
+        }
+        cards.push(chart_card(
+            format!("GPU{} · {}", g.index, g.name),
+            big,
+            parts.join(" · "),
+            pal.data_2,
+            &node.history.samples,
+            ChartKind::Gpu(pos),
+            pal,
+        ));
+    }
+
+    let mut grid = column![].spacing(12);
+    let mut iter = cards.into_iter();
+    while let Some(first) = iter.next() {
+        let second: Element<'_, Message> = iter
+            .next()
+            .unwrap_or_else(|| space::horizontal().width(Length::FillPortion(1)).into());
+        grid = grid.push(row![first, second].spacing(12).width(Length::Fill));
+    }
+    sec_col = sec_col.push(grid);
+
+    if !latest.gpu_processes.is_empty() {
+        let container_name = |cid: &str| -> Option<&str> {
+            node.docker
+                .containers
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.name.as_str())
+        };
+        let header = row![
+            text("GPU").size(11).color(pal.fg_muted).width(Length::Fixed(52.0)),
+            text("PID").size(11).color(pal.fg_muted).width(Length::Fixed(72.0)),
+            text("进程").size(11).color(pal.fg_muted).width(Length::FillPortion(3)),
+            text("所属容器").size(11).color(pal.fg_muted).width(Length::FillPortion(2)),
+            text("显存").size(11).color(pal.fg_muted).width(Length::Fixed(90.0)),
+        ]
+        .spacing(8);
+        let mut table = column![
+            row![
+                text("GPU 计算进程").size(13).color(pal.data_2),
+                tinted_pill(
+                    format!("{} 个进程", latest.gpu_processes.len()),
+                    pal.data_2,
+                    pal
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            header,
+        ]
+        .spacing(6);
+        for p in latest.gpu_processes.iter().take(16) {
+            let owner = match p.container_id.as_deref() {
+                Some(cid) => container_name(cid)
+                    .map(|n| n.trim_start_matches('/').to_string())
+                    .unwrap_or_else(|| format!("容器 {}", &cid[..12.min(cid.len())])),
+                None => "宿主机".to_string(),
+            };
+            let owner_color = if p.container_id.is_some() {
+                pal.primary
+            } else {
+                pal.fg_secondary
+            };
+            table = table.push(
+                row![
+                    text(
+                        p.gpu_index
+                            .map(|i| format!("GPU{}", i))
+                            .unwrap_or_else(|| "-".to_string())
+                    )
+                    .size(11.5)
+                    .color(pal.data_2)
+                    .font(MONO_FONT)
+                    .width(Length::Fixed(52.0)),
+                    text(p.pid.to_string())
+                        .size(11.5)
+                        .color(pal.fg_secondary)
+                        .font(MONO_FONT)
+                        .width(Length::Fixed(72.0)),
+                    text(p.process_name.clone())
+                        .size(11.5)
+                        .color(pal.fg)
+                        .font(MONO_FONT)
+                        .width(Length::FillPortion(3)),
+                    text(owner)
+                        .size(11.5)
+                        .color(owner_color)
+                        .width(Length::FillPortion(2)),
+                    text(
+                        p.used_mem_bytes
+                            .map(format_bytes)
+                            .unwrap_or_else(|| "N/A".to_string())
+                    )
+                    .size(11.5)
+                    .color(pal.data_5)
+                    .font(MONO_FONT)
+                    .width(Length::Fixed(90.0)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        sec_col = sec_col.push(
+            container(table)
+                .padding(13)
+                .width(Length::Fill)
+                .style(move |_t| glass_card_style(pal)),
+        );
+    }
+
+    sec_col.into()
 }
 
 fn view_containers_section<'a>(

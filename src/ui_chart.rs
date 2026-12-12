@@ -118,6 +118,8 @@ pub enum ChartKind {
     Memory,
     Network,
     DiskIo,
+    /// Per-GPU utilization (primary) + VRAM usage % (secondary), by position in `gpus`.
+    Gpu(usize),
 }
 
 pub struct MetricAreaChart<'a> {
@@ -209,6 +211,12 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
                     format!("上限 {}", format_rate_bps(nice_max)),
                 )
             }
+            ChartKind::Gpu(_) => (
+                p.data_2,
+                Some(p.data_5),
+                100.0_f64,
+                "100% · 实线=利用率 浅=显存".to_string(),
+            ),
         };
 
         frame.fill_text(Text {
@@ -231,6 +239,10 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
                 ChartKind::Memory => (s.mem_pct() as f64, None),
                 ChartKind::Network => (s.net_rx_bps, Some(s.net_tx_bps)),
                 ChartKind::DiskIo => (s.disk_read_bps, Some(s.disk_write_bps)),
+                ChartKind::Gpu(i) => match s.gpus.get(i) {
+                    Some(g) => (g.util_pct.unwrap_or(0.0) as f64, Some(g.mem_pct() as f64)),
+                    None => (0.0, Some(0.0)),
+                },
             }
         };
 
@@ -329,6 +341,18 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
                         format_rate_bps(sample.disk_read_bps),
                         format_rate_bps(sample.disk_write_bps)
                     ),
+                    ChartKind::Gpu(i) => match sample.gpus.get(i) {
+                        Some(g) => format!(
+                            "{} · GPU{} {} · 显存 {:.1}%",
+                            sample.time_label,
+                            g.index,
+                            g.util_pct
+                                .map(|v| format!("{:.0}%", v))
+                                .unwrap_or_else(|| "N/A".to_string()),
+                            g.mem_pct()
+                        ),
+                        None => format!("{} · GPU 无数据", sample.time_label),
+                    },
                 };
 
                 let pill_w = (tip_text.chars().count() as f32 * 7.1 + 16.0).min(w - 8.0);

@@ -1,5 +1,6 @@
 use crate::model::{
-    DiskMountInfo, HostMetricsSample, NetIfSample, RawHostListeningSocket, SystemInfo,
+    DiskMountInfo, GpuProcess, GpuSample, HostMetricsSample, NetIfSample, RawHostListeningSocket,
+    SystemInfo,
 };
 use chrono::Local;
 use std::collections::HashMap;
@@ -16,6 +17,14 @@ kern=$(uname -r 2>/dev/null || echo unknown)
 arch=$(uname -m 2>/dev/null || echo unknown)
 cpu_mod=$(grep -m1 -E 'model name|Model|Hardware' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//')
 cores=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+gpu_mode=none
+if command -v nvidia-smi >/dev/null 2>&1; then
+  gpu_mode=nvidia
+else
+  for d in /sys/class/drm/card[0-9]*/device; do
+    if [ -r "$d/gpu_busy_percent" ]; then gpu_mode=amd; break; fi
+  done
+fi
 
 while :; do
   printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
@@ -46,6 +55,40 @@ while :; do
       printf '%s|%s\n' "$p" "$cg"
     fi
   done
+  case $gpu_mode in
+  nvidia)
+    printf '===GPU_NV===\n'
+    timeout 3 nvidia-smi --query-gpu=index,uuid,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,name --format=csv,noheader,nounits 2>/dev/null
+    if [ $((tick % 5)) -eq 0 ]; then
+      printf '===GPU_PROC===\n'
+      gp=$(timeout 3 nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)
+      printf '%s\n' "$gp"
+      printf '===GPU_PROC_CG===\n'
+      for p in $(printf '%s\n' "$gp" | cut -d, -f2 | tr -d ' ' | sort -u); do
+        case $p in ''|*[!0-9]*) continue ;; esac
+        if [ -r "/proc/$p/cgroup" ]; then
+          printf '%s|%s\n' "$p" "$(tr '\n' ';' < "/proc/$p/cgroup" 2>/dev/null)"
+        fi
+      done
+    fi
+    ;;
+  amd)
+    printf '===GPU_AMD===\n'
+    for d in /sys/class/drm/card[0-9]*/device; do
+      [ -r "$d/gpu_busy_percent" ] || continue
+      c=${d%/device}; c=${c##*/}
+      case $c in *-*) continue ;; esac
+      hw=$(ls -d "$d"/hwmon/hwmon* 2>/dev/null | head -n1)
+      t=; pw=; pc=
+      if [ -n "$hw" ]; then
+        t=$(cat "$hw/temp1_input" 2>/dev/null)
+        pw=$(cat "$hw/power1_average" 2>/dev/null || cat "$hw/power1_input" 2>/dev/null)
+        pc=$(cat "$hw/power1_cap" 2>/dev/null)
+      fi
+      printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$c" "$(cat "$d/gpu_busy_percent" 2>/dev/null)" "$(cat "$d/mem_info_vram_used" 2>/dev/null)" "$(cat "$d/mem_info_vram_total" 2>/dev/null)" "$t" "$pw" "$pc" "$(cat "$d/product_name" 2>/dev/null)"
+    done
+    ;;
+  esac
   printf '<<<RSMON_FRAME_END>>>\n'
   tick=$((tick + 1))
   sleep 2 || exit 0
@@ -67,6 +110,7 @@ pub struct HostStreamStatefulParser {
     prev_net_totals: HashMap<String, (u64, u64)>,
     prev_disk_sectors: HashMap<String, (u64, u64)>,
     cached_disks: Vec<DiskMountInfo>,
+    cached_gpu_procs: Vec<GpuProcess>,
 }
 
 impl HostStreamStatefulParser {
@@ -309,6 +353,31 @@ impl HostStreamStatefulParser {
         }
         sample.disks = self.cached_disks.clone();
 
+        // GPU (NVIDIA via nvidia-smi CSV, AMD via amdgpu sysfs)
+        if let Some(nv) = sections.get("GPU_NV") {
+            sample.gpus = parse_nvidia_gpus(nv);
+        } else if let Some(amd) = sections.get("GPU_AMD") {
+            sample.gpus = parse_amd_gpus(amd);
+        }
+        if let Some(procs) = sections.get("GPU_PROC") {
+            let cg = sections
+                .get("GPU_PROC_CG")
+                .map(|s| s.as_str())
+                .unwrap_or_default();
+            self.cached_gpu_procs = parse_nvidia_gpu_procs(procs, cg);
+        }
+        if !sample.gpus.is_empty() {
+            let mut procs = self.cached_gpu_procs.clone();
+            for p in &mut procs {
+                p.gpu_index = sample
+                    .gpus
+                    .iter()
+                    .find(|g| g.uuid == p.gpu_uuid)
+                    .map(|g| g.index);
+            }
+            sample.gpu_processes = procs;
+        }
+
         // Parse cgroup map for PIDs
         let mut pid_cgroups: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
         if let Some(cg_sec) = sections.get("CGROUP") {
@@ -341,6 +410,123 @@ fn calc_cpu_pct(prev: &CpuTimes, curr: &CpuTimes) -> f32 {
     } else {
         ((total_d.saturating_sub(idle_d) as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0) as f32
     }
+}
+
+/// Parse a numeric nvidia-smi / sysfs field; `[N/A]`, `[Not Supported]`, empty -> None.
+fn parse_opt_f32(raw: &str) -> Option<f32> {
+    let v = raw.trim().parse::<f32>().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Parse `nvidia-smi --query-gpu=index,uuid,utilization.gpu,utilization.memory,memory.used,
+/// memory.total,temperature.gpu,power.draw,power.limit,fan.speed,name --format=csv,noheader,nounits`.
+/// `name` is last so that any comma inside a product name is preserved.
+pub fn parse_nvidia_gpus(raw: &str) -> Vec<GpuSample> {
+    const MIB: u64 = 1024 * 1024;
+    let mut gpus = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.splitn(11, ',').map(|s| s.trim()).collect();
+        if cols.len() < 11 {
+            continue;
+        }
+        let Ok(index) = cols[0].parse::<u32>() else {
+            continue;
+        };
+        let mem_used = parse_opt_f32(cols[4]).unwrap_or(0.0).max(0.0) as u64;
+        let mem_total = parse_opt_f32(cols[5]).unwrap_or(0.0).max(0.0) as u64;
+        gpus.push(GpuSample {
+            index,
+            vendor: "NVIDIA",
+            name: cols[10].to_string(),
+            uuid: cols[1].to_string(),
+            util_pct: parse_opt_f32(cols[2]),
+            mem_util_pct: parse_opt_f32(cols[3]),
+            mem_used_bytes: mem_used.saturating_mul(MIB),
+            mem_total_bytes: mem_total.saturating_mul(MIB),
+            temp_c: parse_opt_f32(cols[6]),
+            power_w: parse_opt_f32(cols[7]),
+            power_limit_w: parse_opt_f32(cols[8]),
+            fan_pct: parse_opt_f32(cols[9]),
+        });
+    }
+    gpus
+}
+
+/// Parse AMD sysfs lines: `card|busy%|vram_used_B|vram_total_B|temp_milliC|power_uW|cap_uW|name`.
+pub fn parse_amd_gpus(raw: &str) -> Vec<GpuSample> {
+    let mut gpus = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.splitn(8, '|').map(|s| s.trim()).collect();
+        if cols.len() < 4 || !cols[0].starts_with("card") {
+            continue;
+        }
+        let index = cols[0]
+            .trim_start_matches("card")
+            .parse::<u32>()
+            .unwrap_or(gpus.len() as u32);
+        let get = |i: usize| cols.get(i).copied().unwrap_or("");
+        let name = if get(7).is_empty() {
+            format!("AMD GPU ({})", cols[0])
+        } else {
+            get(7).to_string()
+        };
+        gpus.push(GpuSample {
+            index,
+            vendor: "AMD",
+            name,
+            uuid: cols[0].to_string(),
+            util_pct: parse_opt_f32(get(1)),
+            mem_util_pct: None,
+            mem_used_bytes: get(2).parse().unwrap_or(0),
+            mem_total_bytes: get(3).parse().unwrap_or(0),
+            temp_c: parse_opt_f32(get(4)).map(|v| v / 1000.0),
+            power_w: parse_opt_f32(get(5)).map(|v| v / 1_000_000.0),
+            power_limit_w: parse_opt_f32(get(6)).map(|v| v / 1_000_000.0),
+            fan_pct: None,
+        });
+    }
+    gpus
+}
+
+/// Parse `nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory
+/// --format=csv,noheader,nounits` plus `pid|cgroup;...` lines for container attribution.
+pub fn parse_nvidia_gpu_procs(raw: &str, cgroup_raw: &str) -> Vec<GpuProcess> {
+    let mut pid_cg: HashMap<u32, Option<String>> = HashMap::new();
+    for line in cgroup_raw.lines() {
+        if let Some((pid_str, cg)) = line.split_once('|') {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                pid_cg.insert(pid, extract_container_id_from_cgroup(cg));
+            }
+        }
+    }
+
+    let mut procs = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let Ok(pid) = cols[1].parse::<u32>() else {
+            continue;
+        };
+        // process_name may contain commas; used_memory is always the last column.
+        let used_mib = cols[cols.len() - 1].parse::<u64>().ok();
+        let process_name = cols[2..cols.len() - 1].join(",");
+        procs.push(GpuProcess {
+            gpu_uuid: cols[0].to_string(),
+            gpu_index: None,
+            pid,
+            process_name,
+            used_mem_bytes: used_mib.map(|m| m.saturating_mul(1024 * 1024)),
+            container_id: pid_cg.get(&pid).cloned().flatten(),
+        });
+    }
+    procs.sort_by(|a, b| b.used_mem_bytes.cmp(&a.used_mem_bytes));
+    procs
 }
 
 fn is_virtual_container_iface(iface: &str) -> bool {
@@ -604,6 +790,79 @@ mod tests {
             extract_systemd_unit_from_cgroup(native).as_deref(),
             Some("ssh.service")
         );
+    }
+
+    #[test]
+    fn test_parse_nvidia_gpus_and_procs() {
+        let nv = "0, GPU-aaaa-1111, 87, 41, 20480, 24576, 71, 285.43, 350.00, 64, NVIDIA GeForce RTX 3090\n\
+1, GPU-bbbb-2222, [N/A], [N/A], 0, 81920, 35, [N/A], [N/A], [N/A], NVIDIA A100-SXM4-80GB, Rev, X\n\
+NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n";
+        let gpus = parse_nvidia_gpus(nv);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(gpus[0].util_pct, Some(87.0));
+        assert_eq!(gpus[0].mem_used_bytes, 20480 * 1024 * 1024);
+        assert_eq!(gpus[0].mem_total_bytes, 24576 * 1024 * 1024);
+        assert_eq!(gpus[0].power_w, Some(285.43));
+        assert_eq!(gpus[0].fan_pct, Some(64.0));
+        assert_eq!(gpus[1].util_pct, None);
+        assert_eq!(gpus[1].fan_pct, None);
+        assert_eq!(gpus[1].name, "NVIDIA A100-SXM4-80GB, Rev, X");
+
+        let cid = "8f4e2b91a0c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9";
+        let procs_raw = "GPU-aaaa-1111, 4321, /usr/bin/python3, 18000\nGPU-aaaa-1111, 999, ollama, 2048\n";
+        let cg = format!("4321|0::/system.slice/docker-{}.scope;\n999|0::/system.slice/ollama.service;\n", cid);
+        let procs = parse_nvidia_gpu_procs(procs_raw, &cg);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 4321);
+        assert_eq!(procs[0].process_name, "/usr/bin/python3");
+        assert_eq!(procs[0].used_mem_bytes, Some(18000 * 1024 * 1024));
+        assert_eq!(procs[0].container_id.as_deref(), Some(cid));
+        assert_eq!(procs[1].container_id, None);
+    }
+
+    #[test]
+    fn test_parse_amd_gpus() {
+        let amd = "card0|35|4294967296|17163091968|52000|78000000|203000000|AMD Radeon RX 6800 XT\ncard1|||||||\n";
+        let gpus = parse_amd_gpus(amd);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].vendor, "AMD");
+        assert_eq!(gpus[0].util_pct, Some(35.0));
+        assert_eq!(gpus[0].temp_c, Some(52.0));
+        assert_eq!(gpus[0].power_w, Some(78.0));
+        assert_eq!(gpus[0].power_limit_w, Some(203.0));
+        assert_eq!(gpus[0].mem_total_bytes, 17163091968);
+        assert_eq!(gpus[1].index, 1);
+        assert_eq!(gpus[1].name, "AMD GPU (card1)");
+        assert_eq!(gpus[1].util_pct, None);
+    }
+
+    #[test]
+    fn test_frame_with_gpu_sections_and_proc_cache() {
+        let mut parser = HostStreamStatefulParser::new();
+        let f1 = "===GPU_NV===\n0, GPU-aaaa-1111, 50, 10, 1024, 8192, 60, 100, 200, 30, Tesla T4\n===GPU_PROC===\nGPU-aaaa-1111, 77, python, 512\n===GPU_PROC_CG===\n";
+        let (_, s1, _) = parser.parse_frame(f1);
+        assert_eq!(s1.gpus.len(), 1);
+        assert_eq!(s1.gpu_processes.len(), 1);
+        assert_eq!(s1.gpu_processes[0].gpu_index, Some(0));
+        assert_eq!(s1.gpu_avg_util_pct(), Some(50.0));
+        assert_eq!(s1.gpu_mem_pct(), Some(12.5));
+
+        // Process list is cached across frames that omit GPU_PROC.
+        let f2 = "===GPU_NV===\n0, GPU-aaaa-1111, 70, 10, 1024, 8192, 60, 100, 200, 30, Tesla T4\n";
+        let (_, s2, _) = parser.parse_frame(f2);
+        assert_eq!(s2.gpu_processes.len(), 1);
+
+        // Empty GPU_PROC clears the cache.
+        let f3 = "===GPU_NV===\n0, GPU-aaaa-1111, 0, 0, 0, 8192, 40, 30, 200, 30, Tesla T4\n===GPU_PROC===\n\n===GPU_PROC_CG===\n";
+        let (_, s3, _) = parser.parse_frame(f3);
+        assert!(s3.gpu_processes.is_empty());
+
+        // Hosts without GPU sections report no GPUs.
+        let (_, s4, _) = HostStreamStatefulParser::new().parse_frame("===LOAD===\n0.1 0.2 0.3 1/2 3\n");
+        assert!(s4.gpus.is_empty());
+        assert_eq!(s4.gpu_avg_util_pct(), None);
     }
 
     #[test]

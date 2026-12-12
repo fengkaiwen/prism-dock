@@ -103,6 +103,45 @@ impl DiskMountInfo {
     }
 }
 
+/// One physical GPU snapshot (NVIDIA via `nvidia-smi`, AMD via `amdgpu` sysfs).
+#[derive(Debug, Clone, Default)]
+pub struct GpuSample {
+    pub index: u32,
+    pub vendor: &'static str,
+    pub name: String,
+    /// NVIDIA GPU UUID, or DRM card name (e.g. `card0`) for AMD.
+    pub uuid: String,
+    pub util_pct: Option<f32>,
+    pub mem_util_pct: Option<f32>,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub power_limit_w: Option<f32>,
+    pub fan_pct: Option<f32>,
+}
+
+impl GpuSample {
+    pub fn mem_pct(&self) -> f32 {
+        if self.mem_total_bytes == 0 {
+            0.0
+        } else {
+            (self.mem_used_bytes as f64 / self.mem_total_bytes as f64 * 100.0) as f32
+        }
+    }
+}
+
+/// A compute process currently holding GPU memory (NVIDIA only).
+#[derive(Debug, Clone)]
+pub struct GpuProcess {
+    pub gpu_uuid: String,
+    pub gpu_index: Option<u32>,
+    pub pid: u32,
+    pub process_name: String,
+    pub used_mem_bytes: Option<u64>,
+    pub container_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostMetricsSample {
     pub time_label: String,
@@ -123,9 +162,31 @@ pub struct HostMetricsSample {
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub disks: Vec<DiskMountInfo>,
+    pub gpus: Vec<GpuSample>,
+    pub gpu_processes: Vec<GpuProcess>,
 }
 
 impl HostMetricsSample {
+    /// Average utilization across GPUs that report it.
+    pub fn gpu_avg_util_pct(&self) -> Option<f32> {
+        let vals: Vec<f32> = self.gpus.iter().filter_map(|g| g.util_pct).collect();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum::<f32>() / vals.len() as f32)
+        }
+    }
+
+    /// Aggregate VRAM usage percentage across all GPUs.
+    pub fn gpu_mem_pct(&self) -> Option<f32> {
+        let total: u64 = self.gpus.iter().map(|g| g.mem_total_bytes).sum();
+        if total == 0 {
+            return None;
+        }
+        let used: u64 = self.gpus.iter().map(|g| g.mem_used_bytes).sum();
+        Some((used as f64 / total as f64 * 100.0) as f32)
+    }
+
     pub fn mem_pct(&self) -> f32 {
         if self.mem_total_bytes == 0 {
             0.0
