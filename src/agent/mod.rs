@@ -5,3 +5,5 @@ pub mod config;
 pub mod exec;
 pub mod redact;
 pub mod risk;
+pub mod snapshot;
+pub mod tools;
