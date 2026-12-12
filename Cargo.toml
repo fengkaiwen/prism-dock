@@ -16,7 +16,11 @@ chrono = "0.4.45"
 dirs = "7.0.0"
 futures = "0.3.34"
 iced = { version = "0.14.0", features = ["tokio", "canvas", "advanced"] }
+keyring = "4.2.0"
 rand = "0.10.4"
+regex = "1.13.2"
+rig-core = { version = "=0.47.2", features = ["reqwest"] }
+rig-reqwest = "=0.47.2"
 russh = { version = "0.66.1", default-features = false, features = [
     "flate2",
     "ring",
