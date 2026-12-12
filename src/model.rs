@@ -357,6 +357,7 @@ pub enum BackendCommand {
         alias: String,
     },
     Shutdown,
+    Agent(crate::agent::runtime::AgentCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +402,7 @@ pub enum BackendEvent {
     TrayShowWindow,
     TrayToggleWindow,
     TrayExitRequested,
+    Agent(crate::agent::runtime::AgentEvent),
 }
 
 pub fn format_bytes(bytes: u64) -> String {

@@ -1,3 +1,5 @@
+use crate::agent::runtime::{spawn_agent_runtime, AgentDeps, SessionEntry, SharedSessions};
+use crate::agent::snapshot::SharedSnapshots;
 use crate::collector_docker::{
     poll_docker_snapshot, stream_container_logs_task, DockerCollectorState,
 };
@@ -39,8 +41,35 @@ type SharedTrayStats = Arc<RwLock<HashMap<String, TrayNodeSummary>>>;
 
 /// Entry stream for `iced::Subscription::run(start_backend_stream)`.
 pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
-    iced::stream::channel(256, async move |mut event_tx: futures_mpsc::Sender<BackendEvent>| {
+    iced::stream::channel(256, async move |real_event_tx: futures_mpsc::Sender<BackendEvent>| {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+
+        // Tap every backend event to keep the agent's node snapshots current.
+        let snapshots: SharedSnapshots = Arc::new(RwLock::new(Default::default()));
+        let sessions: SharedSessions = Arc::new(RwLock::new(HashMap::new()));
+        let (tap_tx, tap_rx) = futures_mpsc::channel::<BackendEvent>(256);
+        tokio::spawn(forward_and_snapshot(tap_rx, real_event_tx, snapshots.clone()));
+        let mut event_tx = tap_tx;
+
+        let (agent_ev_tx, mut agent_ev_rx) = mpsc::unbounded_channel();
+        let agent_tx = spawn_agent_runtime(
+            AgentDeps {
+                snapshots: snapshots.clone(),
+                sessions: sessions.clone(),
+                backend_cmd: cmd_tx.clone(),
+                events: agent_ev_tx,
+            },
+            crate::agent::llm::default_factory(),
+        );
+        let mut agent_fwd = event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = agent_ev_rx.recv().await {
+                if agent_fwd.send(BackendEvent::Agent(ev)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let _ = event_tx.send(BackendEvent::Ready(cmd_tx.clone())).await;
 
         let tray_handle = PlatformTrayHandle::spawn(event_tx.clone()).await;
@@ -57,6 +86,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             &docker_clients,
             &tray_stats,
             &tray_handle,
+            &sessions,
         )
         .await;
 
@@ -80,6 +110,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
+                BackendCommand::Agent(c) => {
+                    let _ = agent_tx.send(c);
+                }
                 BackendCommand::ReloadSshConfig => {
                     sync_nodes_incremental(
                         &mut node_tasks,
@@ -87,6 +120,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &docker_clients,
                         &tray_stats,
                         &tray_handle,
+                        &sessions,
                     )
                     .await;
                 }
@@ -179,6 +213,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     }
                     docker_clients.write().await.remove(&alias);
                     tray_stats.write().await.remove(&alias);
+                    sessions.write().await.remove(&alias);
 
                     let del_res = execute_server_deletion(&alias).await;
                     let mut tx_ev = event_tx.clone();
@@ -195,6 +230,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &docker_clients,
                         &tray_stats,
                         &tray_handle,
+                        &sessions,
                     )
                     .await;
                 }
@@ -214,12 +250,59 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
     })
 }
 
+async fn forward_and_snapshot(
+    mut rx: futures_mpsc::Receiver<BackendEvent>,
+    mut out: futures_mpsc::Sender<BackendEvent>,
+    snapshots: SharedSnapshots,
+) {
+    use futures::StreamExt;
+    while let Some(ev) = rx.next().await {
+        {
+            let mut snaps = snapshots.write().await;
+            match &ev {
+                BackendEvent::ServersDiscovered(list) => {
+                    let keep: HashSet<&str> = list.iter().map(|s| s.alias.as_str()).collect();
+                    snaps.retain(|k, _| keep.contains(k.as_str()));
+                    for s in list {
+                        snaps.entry(s.alias.clone()).or_default().config = Some(s.clone());
+                    }
+                }
+                BackendEvent::NodeConnectionChanged { alias, state } => {
+                    snaps.entry(alias.clone()).or_default().connection = Some(state.clone());
+                }
+                BackendEvent::NodeHostUpdated {
+                    alias,
+                    sys_info,
+                    metrics,
+                    raw_sockets,
+                } => {
+                    let e = snaps.entry(alias.clone()).or_default();
+                    e.sys_info = sys_info.clone();
+                    e.latest = Some(metrics.clone());
+                    e.raw_sockets = raw_sockets.clone();
+                }
+                BackendEvent::NodeDockerUpdated { alias, docker } => {
+                    snaps.entry(alias.clone()).or_default().docker = docker.clone();
+                }
+                BackendEvent::ServerDeleted { alias, result: Ok(_) } => {
+                    snaps.remove(alias);
+                }
+                _ => {}
+            }
+        }
+        if out.send(ev).await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn sync_nodes_incremental(
     node_tasks: &mut HashMap<String, (tokio::task::AbortHandle, watch::Sender<u64>)>,
     event_tx: &futures_mpsc::Sender<BackendEvent>,
     docker_clients: &SharedDockerClients,
     tray_stats: &SharedTrayStats,
     tray_handle: &PlatformTrayHandle,
+    sessions: &SharedSessions,
 ) {
     let servers = discover_servers_from_default();
     let active_aliases: HashSet<String> = servers.iter().map(|s| s.alias.clone()).collect();
@@ -235,6 +318,7 @@ async fn sync_nodes_incremental(
         }
         docker_clients.write().await.remove(&alias);
         tray_stats.write().await.remove(&alias);
+        sessions.write().await.remove(&alias);
     }
 
     let mut tx = event_tx.clone();
@@ -262,8 +346,9 @@ async fn sync_nodes_incremental(
         let tx_clone = event_tx.clone();
         let dc_clone = docker_clients.clone();
         let ts_clone = tray_stats.clone();
+        let sess_clone = sessions.clone();
         let join = tokio::spawn(run_node_supervisor(
-            server, tx_clone, dc_clone, ts_clone, wake_rx,
+            server, tx_clone, dc_clone, ts_clone, sess_clone, wake_rx,
         ));
         node_tasks.insert(alias, (join.abort_handle(), wake_tx));
     }
@@ -282,6 +367,7 @@ async fn run_node_supervisor(
     mut event_tx: futures_mpsc::Sender<BackendEvent>,
     docker_clients: SharedDockerClients,
     tray_stats: SharedTrayStats,
+    sessions: SharedSessions,
     mut wake_rx: watch::Receiver<u64>,
 ) {
     let mut backoff_secs = 4_u64;
@@ -330,6 +416,13 @@ async fn run_node_supervisor(
                 .await;
 
                 let session = Arc::new(session);
+                sessions.write().await.insert(
+                    cfg.alias.clone(),
+                    SessionEntry {
+                        handle: session.clone(),
+                        user: cfg.user.clone(),
+                    },
+                );
                 let session_res = run_connected_node_session(
                     &cfg,
                     session,
@@ -339,6 +432,7 @@ async fn run_node_supervisor(
                     &mut wake_rx,
                 )
                 .await;
+                sessions.write().await.remove(&cfg.alias);
 
                 docker_clients.write().await.remove(&cfg.alias);
 
@@ -396,7 +490,7 @@ async fn update_node_status(
         .await;
 }
 
-async fn connect_and_authenticate(
+pub(crate) async fn connect_and_authenticate(
     cfg: &ServerConfig,
 ) -> Result<(russh::client::Handle<SshClientHandler>, u32), ConnectionState> {
     let mut ssh_cfg = russh::client::Config::default();

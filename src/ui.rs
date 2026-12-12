@@ -1,3 +1,4 @@
+use crate::agent::runtime::{AgentCommand, AgentEvent};
 use crate::correlator::{correlate_topology, CorrelatedTopology};
 use crate::model::{
     format_bytes, format_rate_bps, format_uptime, BackendCommand, BackendEvent, ConnectionState,
@@ -10,6 +11,7 @@ use crate::ssh_manage::{
 use crate::ssh_worker::start_backend_stream;
 use crate::theme::{with_alpha, GlassPalette, UiPreferences};
 use crate::tray::{init_main_thread_tray, MainThreadTrayGuard, ICON_64_RGBA};
+use crate::ui_agent::{view_agent_panel, AgentPanelState, ChatItem};
 use crate::ui_chart::{ChartKind, LiquidGlassBackdrop, MetricAreaChart};
 use iced::widget::{
     button, canvas, column, container, mouse_area, progress_bar, row, rule, scrollable, slider,
@@ -98,6 +100,8 @@ pub struct AddServerModalState {
     pub step: u8,
     pub progress_text: String,
     pub error_text: Option<String>,
+    /// Set when the dialog was opened by the ops agent's `add_server` tool.
+    pub agent_request_id: Option<u64>,
 }
 
 impl Default for AddServerModalState {
@@ -114,6 +118,7 @@ impl Default for AddServerModalState {
             step: 0,
             progress_text: String::new(),
             error_text: None,
+            agent_request_id: None,
         }
     }
 }
@@ -177,6 +182,22 @@ pub enum Message {
     ClearLogsView,
     LogFilterChanged(String),
     QuitAppClicked,
+    // Ops agent panel
+    ToggleAgentPanel,
+    AgentInputChanged(String),
+    AgentSend,
+    AgentStop,
+    AgentReset,
+    AgentConfirm(u64, bool),
+    AgentToggleTool(u64),
+    AgentToggleSettings,
+    AgentPresetSelected(&'static str),
+    AgentBaseUrlChanged(String),
+    AgentModelChanged(String),
+    AgentKeyChanged(String),
+    AgentProxyChanged(String),
+    AgentSaveSettings,
+    AgentTestConnection,
 }
 
 pub struct MonitorApp {
@@ -192,6 +213,7 @@ pub struct MonitorApp {
     log_drawer: Option<ActiveLogDrawer>,
     overlay: Option<ActiveOverlay>,
     toast: Option<ToastBanner>,
+    agent: AgentPanelState,
 }
 
 fn build_transparent_window_settings() -> window::Settings {
@@ -224,6 +246,7 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         log_drawer: None,
         overlay: None,
         toast: None,
+        agent: AgentPanelState::default(),
     };
 
     (app, open_task.map(Message::WindowOpened))
@@ -368,6 +391,19 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 Some(ActiveOverlay::ConfirmDelete { is_deleting: true, .. })
             );
             if !busy {
+                if let Some(ActiveOverlay::AddServer(AddServerModalState {
+                    agent_request_id: Some(rid),
+                    ..
+                })) = state.overlay
+                {
+                    send_agent(
+                        state,
+                        AgentCommand::AddServerResult {
+                            request_id: rid,
+                            result: Err("用户取消了添加".to_string()),
+                        },
+                    );
+                }
                 state.overlay = None;
             }
             Task::none()
@@ -569,6 +605,90 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             iced::exit()
         }
         Message::Backend(ev) => handle_backend_event(state, ev),
+        Message::ToggleAgentPanel => {
+            state.agent.open = !state.agent.open;
+            Task::none()
+        }
+        Message::AgentInputChanged(v) => {
+            state.agent.input = v;
+            Task::none()
+        }
+        Message::AgentSend => {
+            let text = state.agent.input.trim().to_string();
+            if text.is_empty() || state.agent.busy {
+                return Task::none();
+            }
+            state.agent.input.clear();
+            state.agent.settings_open = false;
+            state.agent.items.push(ChatItem::User(text.clone()));
+            send_agent(state, AgentCommand::Prompt { text });
+            Task::none()
+        }
+        Message::AgentStop => {
+            send_agent(state, AgentCommand::Cancel);
+            Task::none()
+        }
+        Message::AgentReset => {
+            state.agent.items.clear();
+            send_agent(state, AgentCommand::Reset);
+            Task::none()
+        }
+        Message::AgentConfirm(request_id, approve) => {
+            if let Some(approve) = state.agent.decide(request_id, approve) {
+                send_agent(state, AgentCommand::Confirm { request_id, approve });
+            }
+            Task::none()
+        }
+        Message::AgentToggleTool(id) => {
+            state.agent.toggle_tool(id);
+            Task::none()
+        }
+        Message::AgentToggleSettings => {
+            state.agent.settings_open = !state.agent.settings_open;
+            Task::none()
+        }
+        Message::AgentPresetSelected(id) => {
+            state.agent.select_preset(id);
+            Task::none()
+        }
+        Message::AgentBaseUrlChanged(v) => {
+            state.agent.settings_draft.base_url = v;
+            Task::none()
+        }
+        Message::AgentModelChanged(v) => {
+            state.agent.settings_draft.model = v;
+            Task::none()
+        }
+        Message::AgentKeyChanged(v) => {
+            state.agent.key_draft = v;
+            Task::none()
+        }
+        Message::AgentProxyChanged(v) => {
+            state.agent.settings_draft.proxy = v;
+            Task::none()
+        }
+        Message::AgentSaveSettings => {
+            let key = state.agent.key_draft.trim().to_string();
+            let settings = state.agent.settings_draft.clone();
+            send_agent(
+                state,
+                AgentCommand::SaveSettings {
+                    settings,
+                    api_key: if key.is_empty() { None } else { Some(key) },
+                },
+            );
+            Task::none()
+        }
+        Message::AgentTestConnection => {
+            send_agent(state, AgentCommand::TestConnection);
+            Task::none()
+        }
+    }
+}
+
+fn send_agent(state: &MonitorApp, cmd: AgentCommand) {
+    if let Some(ref tx) = state.cmd_tx {
+        let _ = tx.send(BackendCommand::Agent(cmd));
     }
 }
 
@@ -709,6 +829,19 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
         }
         BackendEvent::ProvisionFinished { result } => match result {
             Ok(new_alias) => {
+                if let Some(ActiveOverlay::AddServer(AddServerModalState {
+                    agent_request_id: Some(rid),
+                    ..
+                })) = state.overlay
+                {
+                    send_agent(
+                        state,
+                        AgentCommand::AddServerResult {
+                            request_id: rid,
+                            result: Ok(new_alias.clone()),
+                        },
+                    );
+                }
                 state.overlay = None;
                 state.selected_alias = Some(new_alias.clone());
                 state.toast = Some(ToastBanner {
@@ -748,6 +881,41 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                     });
                 }
             }
+            Task::none()
+        }
+        BackendEvent::Agent(AgentEvent::OpenAddServer {
+            request_id,
+            host,
+            port,
+            user,
+            alias,
+            note,
+        }) => {
+            if matches!(state.overlay, Some(ActiveOverlay::AddServer(ref f)) if f.is_submitting) {
+                send_agent(
+                    state,
+                    AgentCommand::AddServerResult {
+                        request_id,
+                        result: Err("另一个添加流程正在进行中".to_string()),
+                    },
+                );
+                return Task::none();
+            }
+            let alias_manually_edited = alias.is_some();
+            state.overlay = Some(ActiveOverlay::AddServer(AddServerModalState {
+                alias: alias.unwrap_or_else(|| derive_default_alias(&host)),
+                alias_manually_edited,
+                hostname: host,
+                port: port.to_string(),
+                user,
+                comment_note: note.unwrap_or_default(),
+                agent_request_id: Some(request_id),
+                ..AddServerModalState::default()
+            }));
+            Task::none()
+        }
+        BackendEvent::Agent(ev) => {
+            state.agent.apply(ev);
             Task::none()
         }
         BackendEvent::TrayShowWindow => {
@@ -790,12 +958,14 @@ pub fn view(state: &MonitorApp, _window: window::Id) -> Element<'_, Message> {
     let sidebar = view_sidebar_island(state, pal);
     let workspace = view_main_workspace(state, pal);
 
-    let main_islands = container(
-        row![sidebar, workspace]
-            .spacing(12)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
+    let mut island_row = row![sidebar, workspace]
+        .spacing(12)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if state.agent.open {
+        island_row = island_row.push(view_agent_panel(&state.agent, pal));
+    }
+    let main_islands = container(island_row)
     .padding(12)
     .width(Length::Fill)
     .height(Length::Fill);
@@ -1295,12 +1465,15 @@ fn view_floating_header_bar(state: &MonitorApp, pal: GlassPalette) -> Element<'_
         "🌙 暗色模式"
     };
 
-    let mut right_controls = row![ghost_border_button(
-        mode_toggle_label,
-        Message::ToggleLightDarkClicked,
-        pal.fg,
-        pal
-    )]
+    let mut right_controls = row![
+        ghost_border_button(
+            if state.agent.open { "✦ 收起助手" } else { "✦ 运维助手" },
+            Message::ToggleAgentPanel,
+            pal.primary,
+            pal
+        ),
+        ghost_border_button(mode_toggle_label, Message::ToggleLightDarkClicked, pal.fg, pal)
+    ]
     .spacing(8)
     .align_y(Alignment::Center);
 
@@ -2801,7 +2974,7 @@ fn view_delete_confirm_dialog<'a>(
 
 // ── Reusable GPUI Kit × Liquid Glass Component Primitives ──
 
-fn labeled_field<'a>(
+pub(crate) fn labeled_field<'a>(
     label: &'static str,
     input: impl Into<Element<'a, Message>>,
     pal: GlassPalette,
@@ -2809,7 +2982,7 @@ fn labeled_field<'a>(
     column![text(label).size(11.5).color(pal.fg_secondary), input.into()].spacing(4)
 }
 
-fn styled_text_input<'a>(
+pub(crate) fn styled_text_input<'a>(
     placeholder: &'static str,
     value: &'a str,
     on_input: fn(String) -> Message,
@@ -2842,7 +3015,7 @@ fn styled_text_input<'a>(
         })
 }
 
-fn primary_filled_button<'a>(
+pub(crate) fn primary_filled_button<'a>(
     label: impl Into<String>,
     msg: Message,
     pal: GlassPalette,
@@ -2881,7 +3054,7 @@ fn primary_filled_button<'a>(
     btn.into()
 }
 
-fn destructive_filled_button<'a>(
+pub(crate) fn destructive_filled_button<'a>(
     label: impl Into<String>,
     msg: Message,
     pal: GlassPalette,
@@ -2909,7 +3082,7 @@ fn destructive_filled_button<'a>(
         .into()
 }
 
-fn ghost_border_button<'a>(
+pub(crate) fn ghost_border_button<'a>(
     label: impl Into<String>,
     msg: Message,
     accent: Color,
@@ -2942,7 +3115,7 @@ fn ghost_border_button<'a>(
         .into()
 }
 
-fn segmented_pill_item<'a>(
+pub(crate) fn segmented_pill_item<'a>(
     label: impl Into<String>,
     active: bool,
     msg: Message,
@@ -2982,7 +3155,7 @@ fn segmented_pill_item<'a>(
     .into()
 }
 
-fn tinted_pill<'a>(
+pub(crate) fn tinted_pill<'a>(
     label: impl Into<String>,
     accent: Color,
     pal: GlassPalette,
@@ -3027,7 +3200,7 @@ fn glass_divider<'a>(pal: GlassPalette) -> Element<'a, Message> {
         .into()
 }
 
-fn glass_card_style(pal: GlassPalette) -> container::Style {
+pub(crate) fn glass_card_style(pal: GlassPalette) -> container::Style {
     container::Style {
         background: Some(Background::Color(pal.card_bg)),
         border: Border {

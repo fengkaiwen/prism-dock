@@ -87,9 +87,6 @@ impl AgentSettings {
         std::fs::write(path, json).map_err(|e| format!("写入 agent.json 失败: {}", e))
     }
 
-    pub fn is_complete(&self) -> bool {
-        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
-    }
 }
 
 /// Keyring first, plaintext fallback.
@@ -157,6 +154,5 @@ mod tests {
             assert!(!p.model.is_empty(), "{}", p.id);
         }
         assert!(preset_by_id("deepseek").is_some());
-        assert!(AgentSettings::default().is_complete());
     }
 }

@@ -11,6 +11,7 @@ mod ssh_worker;
 mod theme;
 mod tray;
 mod ui;
+mod ui_agent;
 mod ui_chart;
 
 use crate::correlator::correlate_topology;

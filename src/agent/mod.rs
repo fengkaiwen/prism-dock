@@ -9,3 +9,6 @@ pub mod snapshot;
 pub mod tools;
 pub mod llm;
 pub mod runtime;
+
+#[cfg(test)]
+mod live_tests;
