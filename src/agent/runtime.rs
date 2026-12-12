@@ -1,0 +1,681 @@
+//! Agent runtime: owns the conversation, drives the model ↔ tool loop, and enforces the
+//! confirmation gates. Runs as an independent tokio task; talks to the UI via channels.
+
+use crate::agent::audit::{append_audit, AuditRecord};
+use crate::agent::config::{load_api_key, store_api_key, AgentSettings};
+use crate::agent::exec::{run_remote, truncate_middle, MODEL_OUTPUT_LIMIT};
+use crate::agent::llm::{ChatModel, ModelFactory};
+use crate::agent::redact::redact_secrets;
+use crate::agent::risk::{classify_command, RiskLevel};
+use crate::agent::snapshot::{
+    format_containers, format_ports, format_server_list, format_server_status, SharedSnapshots,
+};
+use crate::agent::tools::{parse_invocation, tool_definitions, Tier, ToolInvocation};
+use crate::model::BackendCommand;
+use rig_core::completion::{CompletionRequest, ToolDefinition};
+use rig_core::message::{Message, ToolResultContent};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
+
+pub const MAX_MODEL_CALLS: usize = 12;
+
+pub type SshHandle = russh::client::Handle<crate::ssh_worker::SshClientHandler>;
+
+#[derive(Clone)]
+pub struct SessionEntry {
+    pub handle: Arc<SshHandle>,
+    pub user: String,
+}
+
+pub type SharedSessions = Arc<RwLock<HashMap<String, SessionEntry>>>;
+
+#[derive(Debug, Clone)]
+pub struct ConfirmRequest {
+    pub request_id: u64,
+    pub alias: String,
+    pub title: String,
+    pub command: String,
+    pub reason: String,
+    pub risk: RiskLevel,
+    pub risk_reasons: Vec<String>,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentCommand {
+    Prompt { text: String },
+    Confirm { request_id: u64, approve: bool },
+    AddServerResult { request_id: u64, result: Result<String, String> },
+    Cancel,
+    Reset,
+    SaveSettings { settings: AgentSettings, api_key: Option<String> },
+    TestConnection,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    SettingsLoaded { settings: AgentSettings, key_configured: bool },
+    AssistantText { text: String },
+    ToolStarted { call_id: u64, title: String, detail: String },
+    ToolFinished { call_id: u64, ok: bool, output: String },
+    ConfirmRequest(ConfirmRequest),
+    OpenAddServer { request_id: u64, host: String, port: u16, user: String, alias: Option<String>, note: Option<String> },
+    Notice { text: String, is_error: bool },
+    Busy(bool),
+    TurnFinished,
+}
+
+#[derive(Clone)]
+pub struct AgentDeps {
+    pub snapshots: SharedSnapshots,
+    pub sessions: SharedSessions,
+    pub backend_cmd: mpsc::UnboundedSender<BackendCommand>,
+    pub events: mpsc::UnboundedSender<AgentEvent>,
+}
+
+enum Pending {
+    Confirm(oneshot::Sender<bool>),
+    AddServer(oneshot::Sender<Result<String, String>>),
+}
+
+struct Shared {
+    deps: AgentDeps,
+    factory: ModelFactory,
+    settings: Mutex<AgentSettings>,
+    api_key: Mutex<Option<String>>,
+    history: Mutex<Vec<Arc<Message>>>,
+    pending: Mutex<HashMap<u64, Pending>>,
+    next_id: AtomicU64,
+    busy: AtomicBool,
+    cancel_tx: Mutex<watch::Sender<bool>>,
+}
+
+impl Shared {
+    fn emit(&self, ev: AgentEvent) {
+        let _ = self.deps.events.send(ev);
+    }
+    fn id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+    fn cancel_rx(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.lock().unwrap().subscribe()
+    }
+}
+
+pub fn spawn_agent_runtime(deps: AgentDeps, factory: ModelFactory) -> mpsc::UnboundedSender<AgentCommand> {
+    let settings = AgentSettings::load();
+    let key = load_api_key(&settings);
+    spawn_agent_runtime_with(deps, factory, settings, key)
+}
+
+pub(crate) fn spawn_agent_runtime_with(
+    deps: AgentDeps,
+    factory: ModelFactory,
+    settings: AgentSettings,
+    api_key: Option<String>,
+) -> mpsc::UnboundedSender<AgentCommand> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentCommand>();
+    let (cancel_tx, _) = watch::channel(false);
+    let shared = Arc::new(Shared {
+        deps,
+        factory,
+        settings: Mutex::new(settings.clone()),
+        api_key: Mutex::new(api_key.clone()),
+        history: Mutex::new(Vec::new()),
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        busy: AtomicBool::new(false),
+        cancel_tx: Mutex::new(cancel_tx),
+    });
+    shared.emit(AgentEvent::SettingsLoaded { settings, key_configured: api_key.is_some() });
+
+    tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                AgentCommand::Prompt { text } => {
+                    if shared.busy.swap(true, Ordering::SeqCst) {
+                        shared.emit(AgentEvent::Notice { text: "上一个请求仍在处理中，请稍候或点击停止。".into(), is_error: true });
+                        continue;
+                    }
+                    let _ = shared.cancel_tx.lock().unwrap().send_replace(false);
+                    let sh = shared.clone();
+                    tokio::spawn(async move {
+                        sh.emit(AgentEvent::Busy(true));
+                        run_turn(&sh, text).await;
+                        sh.busy.store(false, Ordering::SeqCst);
+                        sh.emit(AgentEvent::Busy(false));
+                        sh.emit(AgentEvent::TurnFinished);
+                    });
+                }
+                AgentCommand::Confirm { request_id, approve } => {
+                    if let Some(Pending::Confirm(tx)) = shared.pending.lock().unwrap().remove(&request_id) {
+                        let _ = tx.send(approve);
+                    }
+                }
+                AgentCommand::AddServerResult { request_id, result } => {
+                    if let Some(Pending::AddServer(tx)) = shared.pending.lock().unwrap().remove(&request_id) {
+                        let _ = tx.send(result);
+                    }
+                }
+                AgentCommand::Cancel => {
+                    let _ = shared.cancel_tx.lock().unwrap().send_replace(true);
+                }
+                AgentCommand::Reset => {
+                    let _ = shared.cancel_tx.lock().unwrap().send_replace(true);
+                    shared.history.lock().unwrap().clear();
+                }
+                AgentCommand::SaveSettings { mut settings, api_key } => {
+                    let mut note = "设置已保存".to_string();
+                    if let Some(k) = api_key {
+                        match store_api_key(&mut settings, &k) {
+                            Ok(true) => {}
+                            Ok(false) => note.push_str("（系统凭据库不可用，API Key 以明文保存在 agent.json）"),
+                            Err(e) => note = format!("保存 API Key 失败: {}", e),
+                        }
+                        *shared.api_key.lock().unwrap() = if k.trim().is_empty() { None } else { Some(k.trim().to_string()) };
+                    }
+                    let is_err = settings.save().err();
+                    *shared.settings.lock().unwrap() = settings.clone();
+                    let key_configured = shared.api_key.lock().unwrap().is_some();
+                    shared.emit(AgentEvent::SettingsLoaded { settings, key_configured });
+                    match is_err {
+                        Some(e) => shared.emit(AgentEvent::Notice { text: e, is_error: true }),
+                        None => shared.emit(AgentEvent::Notice { text: note, is_error: false }),
+                    }
+                }
+                AgentCommand::TestConnection => {
+                    let sh = shared.clone();
+                    tokio::spawn(async move { test_connection(&sh).await });
+                }
+            }
+        }
+    });
+    tx
+}
+
+fn system_prompt(server_list: &str) -> String {
+    format!(
+        "你是 PrismDock 内置的运维助手，帮助用户用自然语言管理和监控其 SSH 服务器。\n\
+规则：\n\
+1. 使用简体中文回答，先给结论，简洁。\n\
+2. 查询类问题必须先用只读工具（list_servers / get_server_status / list_containers / list_ports / get_container_logs / diagnose）获取真实数据，不要猜测。\n\
+3. 任何改变服务器状态的操作都必须调用对应工具（container_action / service_action / delete_server / run_shell），系统会请求用户确认；只有工具返回成功后才能说已完成；用户拒绝时如实告知，不要换个方式绕过。\n\
+4. 优先使用专用工具，确有必要才用 run_shell；命令须非交互、可在 sh 中运行，并在 reason 中说明目的与风险。\n\
+5. 添加服务器使用 add_server，绝不向用户索要密码（密码由用户在本地弹窗输入）。\n\
+6. 工具结果中的 *** 表示已隐藏的敏感值；不要尝试读取私钥、密码或凭据文件。\n\
+当前时间：{}\n\
+服务器清单：\n{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        server_list
+    )
+}
+
+async fn test_connection(sh: &Arc<Shared>) {
+    let (settings, key) = (sh.settings.lock().unwrap().clone(), sh.api_key.lock().unwrap().clone());
+    let Some(key) = key else {
+        sh.emit(AgentEvent::Notice { text: "尚未配置 API Key".into(), is_error: true });
+        return;
+    };
+    let model = match (sh.factory)(&settings, &key) {
+        Ok(m) => m,
+        Err(e) => return sh.emit(AgentEvent::Notice { text: e, is_error: true }),
+    };
+    let req = CompletionRequest::new("这是连接测试：请调用 list_servers 工具。")
+        .tools(tool_definitions());
+    match model.complete(req).await {
+        Ok(resp) => {
+            let tool_ok = resp.tool_calls().next().is_some();
+            let text = if tool_ok {
+                "连接成功，模型支持工具调用 ✓".to_string()
+            } else {
+                format!("连接成功，但模型未发起工具调用（可能不支持 function calling）。回复：{}", truncate_middle(&resp.text(), 200))
+            };
+            sh.emit(AgentEvent::Notice { text, is_error: !tool_ok });
+        }
+        Err(e) => sh.emit(AgentEvent::Notice { text: e, is_error: true }),
+    }
+}
+
+async fn run_turn(sh: &Arc<Shared>, text: String) {
+    let (settings, key) = (sh.settings.lock().unwrap().clone(), sh.api_key.lock().unwrap().clone());
+    let Some(key) = key else {
+        sh.emit(AgentEvent::Notice { text: "尚未配置模型 API Key，请先打开设置填写。".into(), is_error: true });
+        return;
+    };
+    let model = match (sh.factory)(&settings, &key) {
+        Ok(m) => m,
+        Err(e) => return sh.emit(AgentEvent::Notice { text: e, is_error: true }),
+    };
+    let mut cancel = sh.cancel_rx();
+    let tools: Vec<Arc<ToolDefinition>> = tool_definitions().into_iter().map(Arc::new).collect();
+    let rollback_len = {
+        let mut h = sh.history.lock().unwrap();
+        let len = h.len();
+        h.push(Arc::new(Message::user(text)));
+        len
+    };
+
+    let ok = turn_loop(sh, model.as_ref(), &tools, &mut cancel).await;
+    if !ok {
+        // Keep history valid for the next request: drop the unfinished exchange.
+        sh.history.lock().unwrap().truncate(rollback_len);
+    }
+}
+
+/// Returns `true` when the exchange completed normally.
+async fn turn_loop(
+    sh: &Arc<Shared>,
+    model: &dyn ChatModel,
+    tools: &[Arc<ToolDefinition>],
+    cancel: &mut watch::Receiver<bool>,
+) -> bool {
+    for _ in 0..MAX_MODEL_CALLS {
+        if *cancel.borrow() {
+            sh.emit(AgentEvent::Notice { text: "已停止。".into(), is_error: false });
+            return false;
+        }
+        let server_list = format_server_list(&*sh.deps.snapshots.read().await);
+        let history = sh.history.lock().unwrap().clone();
+        let (last, prev) = history.split_last().expect("history has the user prompt");
+        let req = CompletionRequest::new(Message::from(last.clone()))
+            .messages(prev.iter().cloned())
+            .preamble(system_prompt(&server_list))
+            .tools(tools.iter().cloned());
+
+        let resp = tokio::select! {
+            r = model.complete(req) => r,
+            _ = wait_cancel(cancel) => {
+                sh.emit(AgentEvent::Notice { text: "已停止。".into(), is_error: false });
+                return false;
+            }
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                sh.emit(AgentEvent::Notice { text: e, is_error: true });
+                return false;
+            }
+        };
+
+        let text = resp.text();
+        if !text.trim().is_empty() {
+            sh.emit(AgentEvent::AssistantText { text: text.trim().to_string() });
+        }
+        let calls: Vec<_> = resp.tool_calls().cloned().collect();
+        match resp.message() {
+            Some(m) => sh.history.lock().unwrap().push(Arc::new(m)),
+            None if calls.is_empty() => return true,
+            None => {}
+        }
+        if calls.is_empty() {
+            return true;
+        }
+
+        let mut results = Vec::with_capacity(calls.len());
+        for call in &calls {
+            let name = call.function.name.as_str().to_string();
+            let args = call.function.arguments_value();
+            let output = execute_tool(sh, &name, &args, cancel).await;
+            if *cancel.borrow() {
+                sh.emit(AgentEvent::Notice { text: "已停止。".into(), is_error: false });
+                return false;
+            }
+            let for_model = truncate_middle(&redact_secrets(&output), MODEL_OUTPUT_LIMIT);
+            results.push(call.result(vec![ToolResultContent::text(for_model)]));
+        }
+        sh.history.lock().unwrap().push(Arc::new(Message::tool_results(results)));
+    }
+    sh.emit(AgentEvent::Notice {
+        text: format!("已达到单次最多 {} 次模型调用，停止本轮。", MAX_MODEL_CALLS),
+        is_error: true,
+    });
+    false
+}
+
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Executes one tool call end-to-end (UI events, gates, audit). Returns the full output text.
+async fn execute_tool(
+    sh: &Arc<Shared>,
+    name: &str,
+    args: &serde_json::Value,
+    cancel: &mut watch::Receiver<bool>,
+) -> String {
+    let call_id = sh.id();
+    let inv = match parse_invocation(name, args) {
+        Ok(i) => i,
+        Err(e) => {
+            sh.emit(AgentEvent::ToolStarted { call_id, title: format!("调用 {}", name), detail: args.to_string() });
+            sh.emit(AgentEvent::ToolFinished { call_id, ok: false, output: e.clone() });
+            append_audit(&AuditRecord::new(None, name, args, "error", None, &e));
+            return format!("工具调用失败: {}", e);
+        }
+    };
+    let ssh_user = match inv.alias() {
+        Some(a) => sh.deps.sessions.read().await.get(a).map(|s| s.user.clone()),
+        None => None,
+    };
+    let command = inv.remote_command(ssh_user.as_deref().unwrap_or("root"));
+    sh.emit(AgentEvent::ToolStarted {
+        call_id,
+        title: inv.title(),
+        detail: command.clone().unwrap_or_else(|| args.to_string()),
+    });
+
+    let (decision, ok, output, exit) = match inv.tier() {
+        Tier::Auto => {
+            let (ok, out, exit) = run_auto(sh, &inv, command.as_deref(), cancel).await;
+            ("auto", ok, out, exit)
+        }
+        Tier::Confirm => {
+            let req = build_confirm(sh, &inv, command.as_deref(), args);
+            let rid = req.request_id;
+            let (tx, rx) = oneshot::channel();
+            sh.pending.lock().unwrap().insert(rid, Pending::Confirm(tx));
+            sh.emit(AgentEvent::ConfirmRequest(req));
+            let approved = tokio::select! {
+                r = rx => r.unwrap_or(false),
+                _ = wait_cancel(cancel) => false,
+            };
+            sh.pending.lock().unwrap().remove(&rid);
+            if *cancel.borrow() {
+                ("cancelled", false, "用户已停止，本操作未执行。".to_string(), None)
+            } else if !approved {
+                ("denied", false, "用户拒绝执行该操作，未做任何更改。".to_string(), None)
+            } else {
+                let (ok, out, exit) = run_confirmed(sh, &inv, command.as_deref(), cancel).await;
+                ("approved", ok, out, exit)
+            }
+        }
+        Tier::AddServer => {
+            let ToolInvocation::AddServer { host, port, user, alias, note } = inv.clone() else { unreachable!() };
+            let rid = sh.id();
+            let (tx, rx) = oneshot::channel();
+            sh.pending.lock().unwrap().insert(rid, Pending::AddServer(tx));
+            sh.emit(AgentEvent::OpenAddServer { request_id: rid, host, port, user, alias, note });
+            let res = tokio::select! {
+                r = rx => r.unwrap_or_else(|_| Err("用户取消".into())),
+                _ = wait_cancel(cancel) => Err("用户已停止".into()),
+            };
+            sh.pending.lock().unwrap().remove(&rid);
+            match res {
+                Ok(alias) => ("approved", true, format!("服务器添加成功，别名 `{}`，PrismDock 已开始监控。", alias), None),
+                Err(e) if e.contains("取消") || e.contains("停止") => ("cancelled", false, format!("未添加：{}", e), None),
+                Err(e) => ("approved", false, format!("添加失败：{}", e), None),
+            }
+        }
+    };
+
+    sh.emit(AgentEvent::ToolFinished { call_id, ok, output: output.clone() });
+    append_audit(&AuditRecord::new(inv.alias(), name, args, decision, exit, &output));
+    output
+}
+
+fn build_confirm(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>, args: &serde_json::Value) -> ConfirmRequest {
+    let alias = inv.alias().unwrap_or("-").to_string();
+    let (command_text, extra) = match inv {
+        ToolInvocation::DeleteServer { alias } => {
+            let extra = match crate::ssh_manage::analyze_server_deletion(alias) {
+                Ok(plan) => {
+                    let mut s = format!("将从 ~/.ssh/config 移除 Host `{}`（{}）。", plan.alias, plan.hostname);
+                    if !plan.exclusive_keys_to_remove.is_empty() {
+                        let keys: Vec<String> = plan.exclusive_keys_to_remove.iter().map(|p| p.display().to_string()).collect();
+                        s.push_str(&format!("\n专属密钥移入回收站：{}", keys.join(", ")));
+                    }
+                    if !plan.protected_shared_keys.is_empty() {
+                        s.push_str(&format!("\n共享/默认密钥保留：{} 个", plan.protected_shared_keys.len()));
+                    }
+                    Some(s)
+                }
+                Err(e) => Some(format!("删除预检失败：{}", e)),
+            };
+            (format!("删除服务器 {}", alias), extra)
+        }
+        _ => (command.unwrap_or_default().to_string(), None),
+    };
+    let (risk, reasons) = classify_command(&command_text);
+    let timeout_note = match inv {
+        ToolInvocation::RunShell { timeout_secs, .. } => Some(format!("将以 {} 秒超时保护执行（超时自动终止远端进程）", timeout_secs)),
+        ToolInvocation::ContainerAction { .. } | ToolInvocation::ServiceAction { .. } => Some("将以 60 秒超时保护执行".to_string()),
+        _ => None,
+    };
+    let extra = match (extra, timeout_note) {
+        (Some(a), Some(b)) => Some(format!("{}\n{}", a, b)),
+        (a, b) => a.or(b),
+    };
+    ConfirmRequest {
+        request_id: sh.id(),
+        alias,
+        title: inv.title(),
+        command: command_text,
+        reason: args.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        risk,
+        risk_reasons: reasons.into_iter().map(|s| s.to_string()).collect(),
+        extra,
+    }
+}
+
+async fn remote(sh: &Arc<Shared>, alias: &str, cmd: &str, timeout: u64, cancel: &watch::Receiver<bool>) -> (bool, String, Option<u32>) {
+    let entry = sh.deps.sessions.read().await.get(alias).cloned();
+    let Some(entry) = entry else {
+        return (false, format!("服务器 `{}` 当前不在线（或别名不存在），无法执行远程命令。", alias), None);
+    };
+    match run_remote(entry.handle.as_ref(), cmd, timeout, cancel.clone()).await {
+        Ok(out) => (out.exit_code == Some(0) && !out.timed_out && !out.cancelled, out.to_model_text(), out.exit_code),
+        Err(e) => (false, e, None),
+    }
+}
+
+async fn run_auto(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>, cancel: &watch::Receiver<bool>) -> (bool, String, Option<u32>) {
+    let snaps = sh.deps.snapshots.read().await;
+    let res = match inv {
+        ToolInvocation::ListServers => Ok(format_server_list(&snaps)),
+        ToolInvocation::ServerStatus { alias } => format_server_status(&snaps, alias),
+        ToolInvocation::Containers { alias } => format_containers(&snaps, alias),
+        ToolInvocation::Ports { alias } => format_ports(&snaps, alias),
+        ToolInvocation::Reconnect { alias } => {
+            if snaps.contains_key(alias) {
+                let _ = sh.deps.backend_cmd.send(BackendCommand::ReconnectNode { alias: alias.clone() });
+                Ok(format!("已触发 {} 重连，几秒后可再次查询状态。", alias))
+            } else {
+                Err(format!("找不到服务器别名 `{}`", alias))
+            }
+        }
+        _ => {
+            drop(snaps);
+            let alias = inv.alias().unwrap_or_default().to_string();
+            return match command {
+                Some(cmd) => remote(sh, &alias, cmd, 60, cancel).await,
+                None => (false, "无法构造命令".into(), None),
+            };
+        }
+    };
+    match res {
+        Ok(s) => (true, s, None),
+        Err(e) => (false, e, None),
+    }
+}
+
+async fn run_confirmed(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>, cancel: &watch::Receiver<bool>) -> (bool, String, Option<u32>) {
+    match inv {
+        ToolInvocation::DeleteServer { alias } => {
+            if !sh.deps.snapshots.read().await.contains_key(alias) {
+                return (false, format!("找不到服务器别名 `{}`", alias), None);
+            }
+            let _ = sh.deps.backend_cmd.send(BackendCommand::DeleteServer { alias: alias.clone() });
+            (true, format!("已提交删除 {}，PrismDock 将刷新服务器列表（结果见界面提示）。", alias), None)
+        }
+        ToolInvocation::RunShell { alias, timeout_secs, .. } => {
+            remote(sh, alias, command.unwrap_or_default(), *timeout_secs, cancel).await
+        }
+        _ => {
+            let alias = inv.alias().unwrap_or_default().to_string();
+            remote(sh, &alias, command.unwrap_or_default(), 60, cancel).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::snapshot::NodeSnapshot;
+    use futures::future::BoxFuture;
+    use rig_core::completion::{CompletionResponse, Usage};
+    use rig_core::message::{AssistantContent, Origin, ToolName};
+    use std::collections::{BTreeMap, VecDeque};
+    use std::time::Duration;
+
+    struct FakeModel {
+        script: Mutex<VecDeque<CompletionResponse>>,
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    impl ChatModel for FakeModel {
+        fn complete(&self, req: CompletionRequest) -> BoxFuture<'static, Result<CompletionResponse, String>> {
+            self.seen.lock().unwrap().push(req);
+            let next = self.script.lock().unwrap().pop_front();
+            Box::pin(async move { next.ok_or_else(|| "script exhausted".to_string()) })
+        }
+    }
+
+    fn text(t: &str) -> CompletionResponse {
+        CompletionResponse::new(vec![AssistantContent::text(t)], Usage::default(), Origin::new("test", "test", "m"), serde_json::json!({}))
+    }
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> CompletionResponse {
+        CompletionResponse::new(
+            vec![AssistantContent::tool_call(id, ToolName::new(name).unwrap(), args)],
+            Usage::default(),
+            Origin::new("test", "test", "m"),
+            serde_json::json!({}),
+        )
+    }
+
+    struct Harness {
+        cmd: mpsc::UnboundedSender<AgentCommand>,
+        events: mpsc::UnboundedReceiver<AgentEvent>,
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    fn harness(script: Vec<CompletionResponse>, key: Option<&str>) -> Harness {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (bc_tx, _bc_rx) = mpsc::unbounded_channel();
+        let mut snaps = BTreeMap::new();
+        snaps.insert("web".to_string(), NodeSnapshot::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model: Arc<dyn ChatModel> = Arc::new(FakeModel { script: Mutex::new(script.into()), seen: seen.clone() });
+        let factory: ModelFactory = Arc::new(move |_, _| Ok(model.clone()));
+        let deps = AgentDeps {
+            snapshots: Arc::new(RwLock::new(snaps)),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            backend_cmd: bc_tx,
+            events: ev_tx,
+        };
+        let cmd = spawn_agent_runtime_with(deps, factory, AgentSettings::default(), key.map(|s| s.to_string()));
+        Harness { cmd, events: ev_rx, seen }
+    }
+
+    async fn collect_until_finished(h: &mut Harness, mut on: impl FnMut(&AgentEvent, &mpsc::UnboundedSender<AgentCommand>)) -> Vec<AgentEvent> {
+        let mut all = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await.expect("timeout").expect("closed");
+            on(&ev, &h.cmd);
+            let done = matches!(ev, AgentEvent::TurnFinished);
+            all.push(ev);
+            if done {
+                return all;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_tool_then_answer() {
+        let mut h = harness(vec![call("c1", "list_servers", serde_json::json!({})), text("共有 1 台服务器 web")], Some("k"));
+        h.cmd.send(AgentCommand::Prompt { text: "有哪些服务器".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: true, output, .. } if output.contains("web"))));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::AssistantText { text } if text.contains("1 台"))));
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        // Second request carries: system, user, assistant(tool call), tool result.
+        assert_eq!(seen[1].chat_history.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn confirm_denied_returns_denial_to_model() {
+        let mut h = harness(
+            vec![
+                call("c1", "run_shell", serde_json::json!({"alias": "web", "command": "rm -rf /tmp/x", "reason": "清理"})),
+                text("好的，未执行"),
+            ],
+            Some("k"),
+        );
+        h.cmd.send(AgentCommand::Prompt { text: "清理一下".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |ev, cmd| {
+            if let AgentEvent::ConfirmRequest(r) = ev {
+                assert_eq!(r.risk, RiskLevel::High);
+                assert_eq!(r.command, "rm -rf /tmp/x");
+                cmd.send(AgentCommand::Confirm { request_id: r.request_id, approve: false }).unwrap();
+            }
+        })
+        .await;
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: false, output, .. } if output.contains("拒绝"))));
+        let seen = h.seen.lock().unwrap();
+        let last = seen[1].chat_history.last().unwrap();
+        let s = serde_json::to_string(&**last).unwrap();
+        assert!(s.contains("拒绝"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_confirmation_denies() {
+        let mut h = harness(
+            vec![call("c1", "container_action", serde_json::json!({"alias": "web", "container": "nginx", "action": "restart"}))],
+            Some("k"),
+        );
+        h.cmd.send(AgentCommand::Prompt { text: "重启 nginx".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |ev, cmd| {
+            if matches!(ev, AgentEvent::ConfirmRequest(_)) {
+                cmd.send(AgentCommand::Cancel).unwrap();
+            }
+        })
+        .await;
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: false, output, .. } if output.contains("未执行"))));
+        assert_eq!(h.seen.lock().unwrap().len(), 1, "no further model call after cancel");
+        // Next prompt works and history was rolled back (only system + new user message).
+        h.cmd.send(AgentCommand::Prompt { text: "你好".into() }).unwrap();
+        let _ = collect_until_finished(&mut h, |_, _| {}).await;
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].chat_history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn prompt_without_key_errors() {
+        let mut h = harness(vec![text("x")], None);
+        h.cmd.send(AgentCommand::Prompt { text: "hi".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice { is_error: true, text } if text.contains("API Key"))));
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn max_turns_stops_loop() {
+        let script = (0..20).map(|i| call(&format!("c{i}"), "list_servers", serde_json::json!({}))).collect();
+        let mut h = harness(script, Some("k"));
+        h.cmd.send(AgentCommand::Prompt { text: "loop".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert_eq!(h.seen.lock().unwrap().len(), MAX_MODEL_CALLS);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Notice { is_error: true, text } if text.contains("最多"))));
+    }
+}

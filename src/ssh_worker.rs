@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch, RwLock};
 
-struct SshClientHandler;
+pub(crate) struct SshClientHandler;
 
 impl russh::client::Handler for SshClientHandler {
     type Error = russh::Error;
