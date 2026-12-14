@@ -12,7 +12,7 @@ use iced::widget::{button, column, container, row, scrollable, space, text, text
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
 pub const PANEL_WIDTH: f32 = 420.0;
-const UI_OUTPUT_LIMIT: usize = 6000;
+const UI_OUTPUT_LIMIT: usize = 20_000;
 
 #[derive(Debug, Clone)]
 pub enum ChatItem {
@@ -80,6 +80,7 @@ impl AgentPanelState {
             }
             AgentEvent::ConfirmRequest(req) => {
                 self.open = true;
+                self.settings_open = false;
                 self.items.push(ChatItem::Confirm { req, decided: None, armed: false });
             }
             AgentEvent::Notice { text, is_error } => self.items.push(ChatItem::Notice { text, is_error }),
@@ -98,6 +99,13 @@ impl AgentPanelState {
             }
             AgentEvent::OpenAddServer { .. } | AgentEvent::TurnFinished => {}
         }
+    }
+
+    pub fn tool_output(&self, call_id: u64) -> Option<String> {
+        self.items.iter().find_map(|it| match it {
+            ChatItem::Tool { call_id: id, output: Some(o), .. } if *id == call_id => Some(o.clone()),
+            _ => None,
+        })
     }
 
     pub fn toggle_tool(&mut self, call_id: u64) {
@@ -143,11 +151,11 @@ fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…（界面仅显示前 {} 字节）", &s[..end], max)
+    format!(
+        "{}\n（界面保留头尾共 {} 字节，完整内容请点「复制全文」）",
+        crate::agent::exec::truncate_middle(s, max),
+        max
+    )
 }
 
 pub fn view_agent_panel<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, Message> {
@@ -281,6 +289,14 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
             if *expanded {
                 c = c.push(text(format!("$ {}", detail)).size(11).font(MONO_FONT).color(pal.fg_secondary));
                 if let Some(o) = output {
+                    c = c.push(
+                        row![
+                            text(format!("输出 {} 字节", o.len())).size(10.5).color(pal.fg_muted),
+                            space::horizontal(),
+                            ghost_border_button("复制全文", Message::AgentCopyToolOutput(*call_id), pal.fg_secondary, pal),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
                     c = c.push(
                         container(text(clip(o, UI_OUTPUT_LIMIT)).size(11).font(MONO_FONT).color(pal.fg))
                             .padding(8)
@@ -434,6 +450,13 @@ mod tests {
         st.apply(AgentEvent::ConfirmRequest(req(3, RiskLevel::Normal)));
         st.apply(AgentEvent::Busy(false));
         assert_eq!(st.decide(3, true), None);
+    }
+
+    #[test]
+    fn confirm_request_leaves_settings_page() {
+        let mut st = AgentPanelState { settings_open: true, ..Default::default() };
+        st.apply(AgentEvent::ConfirmRequest(req(9, RiskLevel::Normal)));
+        assert!(st.open && !st.settings_open);
     }
 
     #[test]

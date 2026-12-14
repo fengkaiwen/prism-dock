@@ -11,11 +11,13 @@ pub enum RiskLevel {
 
 static HIGH_RISK_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     let rules: &[(&str, &'static str)] = &[
-        (r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*(r[a-zA-Z]*f|f[a-zA-Z]*r)", "递归强制删除 (rm -rf)"),
-        (r"\brm\s+.*--recursive.*--force|\brm\s+.*--force.*--recursive", "递归强制删除 (rm --recursive --force)"),
+        (r"(?i)\brm\s+(-[a-z]*\s+)*-[a-z]*(r[a-z]*f|f[a-z]*r)", "递归强制删除 (rm -rf)"),
+        (r"(?i)\brm\s+(\S+\s+)*(-[a-z]*r[a-z]*|--recursive)\s+(\S+\s+)*(-[a-z]*f[a-z]*|--force)\b", "递归强制删除 (rm -r -f)"),
+        (r"(?i)\brm\s+(\S+\s+)*(-[a-z]*f[a-z]*|--force)\s+(\S+\s+)*(-[a-z]*r[a-z]*|--recursive)\b", "递归强制删除 (rm -f -r)"),
         (r"\bmkfs(\.[a-z0-9]+)?\b", "格式化文件系统 (mkfs)"),
         (r"\bdd\b.*\bof=", "dd 写入设备/文件"),
-        (r"(^|[;&|]\s*|\bsudo\s+)(shutdown|reboot|poweroff|halt)\b", "关机 / 重启"),
+        (r"(^|[;&|]\s*|\bsudo\s+|/)(shutdown|reboot|poweroff|halt)\b", "关机 / 重启"),
+        (r"\bsystemctl\s+(reboot|poweroff|halt|kexec|suspend|hibernate)\b", "关机 / 重启 (systemctl)"),
         (r"\binit\s+[06]\b", "切换运行级别关机 / 重启"),
         (r">\s*/dev/(sd|nvme|vd|xvd|hd|mmcblk)", "直接写入块设备"),
         (r":\(\)\s*\{.*\};\s*:", "fork 炸弹"),
@@ -23,8 +25,9 @@ static HIGH_RISK_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         (r"\buserdel\b", "删除系统用户"),
         (r"\biptables\s+(-[a-zA-Z]*F|--flush)|\bnft\s+flush\b", "清空防火墙规则"),
         (r"\bsystemctl\s+(stop|disable|mask)\s+(sshd?|ssh\.service|sshd\.service)\b", "停止 / 禁用 SSH 服务（可能失联）"),
+        (r"\bservice\s+sshd?\s+stop\b", "停止 SSH 服务（可能失联）"),
         (r"\bdocker\s+(system|volume|image|container)\s+prune\b", "批量清理 Docker 资源"),
-        (r"\bkill\s+(-9\s+|-KILL\s+|-s\s+KILL\s+)?1\b", "杀死 init 进程"),
+        (r"\bkill\s+(-9\s+|-KILL\s+|-s\s+KILL\s+)?-?1\b", "杀死 init / 全部进程"),
         (r"\bwipefs\b|\bsgdisk\b|\bfdisk\b|\bparted\b", "修改磁盘分区"),
     ];
     rules
@@ -77,12 +80,20 @@ mod tests {
             "iptables -F",
             "echo x > /dev/sda",
             "kill -9 1",
+            "rm -Rf /",
+            "rm -fR /data",
+            "rm -r -f /srv",
+            "rm --force --recursive /x",
+            "systemctl reboot",
+            "/sbin/reboot",
+            "kill -9 -1",
+            "service sshd stop",
         ] {
             let (lvl, why) = classify_command(cmd);
             assert_eq!(lvl, RiskLevel::High, "should be high: {cmd}");
             assert!(!why.is_empty());
         }
-        for cmd in ["ls -la", "df -h", "docker ps", "rm file.txt", "systemctl status nginx", "cat /etc/os-release"] {
+        for cmd in ["ls -la", "df -h", "docker ps", "rm file.txt", "rm -r build", "rm -f a.log", "kill -9 1234", "systemctl status nginx", "cat /etc/os-release"] {
             assert_eq!(classify_command(cmd).0, RiskLevel::Normal, "should be normal: {cmd}");
         }
     }

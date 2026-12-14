@@ -145,13 +145,41 @@ pub fn parse_invocation(name: &str, args: &Value) -> Result<ToolInvocation, Stri
             action: action(args)?,
         },
         "delete_server" => ToolInvocation::DeleteServer { alias: s_req(args, "alias")? },
-        "add_server" => ToolInvocation::AddServer {
-            host: s_req(args, "host")?,
-            port: n_opt(args, "port").unwrap_or(22).clamp(1, 65535) as u16,
-            user: s_opt(args, "user").unwrap_or_else(|| "root".into()),
-            alias: s_opt(args, "alias"),
-            note: s_opt(args, "note"),
-        },
+        "add_server" => {
+            let host = s_req(args, "host")?;
+            if host.len() > 253
+                || host.starts_with('-')
+                || !host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+            {
+                return Err(format!("host 不是合法的主机名或 IP: {}", host));
+            }
+            let user = s_opt(args, "user").unwrap_or_else(|| "root".into());
+            if user.len() > 32
+                || user.starts_with('-')
+                || !user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            {
+                return Err(format!("user 含非法字符: {}", user));
+            }
+            let alias = match s_opt(args, "alias") {
+                Some(a) if a.starts_with('-') || !is_safe_target(&a) || a.contains('/') => {
+                    return Err(format!("alias 含非法字符: {}", a))
+                }
+                other => other,
+            };
+            let note = s_opt(args, "note");
+            if let Some(n) = &note {
+                if n.chars().any(|c| c.is_control()) || n.chars().count() > 80 {
+                    return Err("note 不能包含换行/控制字符，且不超过 80 字".to_string());
+                }
+            }
+            ToolInvocation::AddServer {
+                host,
+                port: n_opt(args, "port").unwrap_or(22).clamp(1, 65535) as u16,
+                user,
+                alias,
+                note,
+            }
+        }
         "run_shell" => ToolInvocation::RunShell {
             alias: s_req(args, "alias")?,
             command: s_req(args, "command")?,
@@ -283,6 +311,22 @@ mod tests {
         assert_eq!(add.tier(), Tier::AddServer);
         assert!(matches!(add, ToolInvocation::AddServer { port: 2222, ref user, .. } if user == "root"));
         assert_eq!(parse_invocation("list_servers", &Value::Null).unwrap().tier(), Tier::Auto);
+    }
+
+    #[test]
+    fn add_server_rejects_injection() {
+        let bad = [
+            json!({"host": "1.2.3.4", "note": "x\nHost *\n    ProxyCommand calc"}),
+            json!({"host": "1.2.3.4\nHost *"}),
+            json!({"host": "-oProxyCommand=x"}),
+            json!({"host": "1.2.3.4", "user": "root\nHost *"}),
+            json!({"host": "1.2.3.4", "alias": "a b"}),
+        ];
+        for b in bad {
+            assert!(parse_invocation("add_server", &b).is_err(), "{b}");
+        }
+        assert!(parse_invocation("add_server", &json!({"host": "db-1.example.com", "user": "ubuntu", "alias": "db1", "note": "生产数据库"})).is_ok());
+        assert!(parse_invocation("add_server", &json!({"host": "2001:db8::1"})).is_ok());
     }
 
     #[test]

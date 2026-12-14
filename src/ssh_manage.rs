@@ -689,6 +689,14 @@ pub fn append_host_block_to_config(
     if !out.is_empty() {
         out.push_str("\n\n");
     }
+    // Defense in depth: a field containing a line break could inject extra config directives.
+    let one_line = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).collect() };
+    let (comment_note, alias, hostname, user) = (
+        one_line(comment_note),
+        one_line(alias),
+        one_line(hostname),
+        one_line(user),
+    );
     out.push_str(&format!(
         "# ── {} ──────────────────────\nHost {}\n    HostName {}\n    Port {}\n    User {}\n    IdentityFile {}\n    IdentitiesOnly yes\n    ServerAliveInterval 30\n    StrictHostKeyChecking accept-new\n",
         comment_note, alias, hostname, port, user, identity_tilde_path

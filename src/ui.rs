@@ -102,6 +102,8 @@ pub struct AddServerModalState {
     pub error_text: Option<String>,
     /// Set when the dialog was opened by the ops agent's `add_server` tool.
     pub agent_request_id: Option<u64>,
+    /// Last provisioning failure, reported to the agent if the user then closes the dialog.
+    pub last_error: Option<String>,
 }
 
 impl Default for AddServerModalState {
@@ -119,6 +121,7 @@ impl Default for AddServerModalState {
             progress_text: String::new(),
             error_text: None,
             agent_request_id: None,
+            last_error: None,
         }
     }
 }
@@ -190,6 +193,7 @@ pub enum Message {
     AgentReset,
     AgentConfirm(u64, bool),
     AgentToggleTool(u64),
+    AgentCopyToolOutput(u64),
     AgentToggleSettings,
     AgentPresetSelected(&'static str),
     AgentBaseUrlChanged(String),
@@ -391,19 +395,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 Some(ActiveOverlay::ConfirmDelete { is_deleting: true, .. })
             );
             if !busy {
-                if let Some(ActiveOverlay::AddServer(AddServerModalState {
-                    agent_request_id: Some(rid),
-                    ..
-                })) = state.overlay
-                {
-                    send_agent(
-                        state,
-                        AgentCommand::AddServerResult {
-                            request_id: rid,
-                            result: Err("用户取消了添加".to_string()),
-                        },
-                    );
-                }
+                release_agent_dialog(state, "用户取消了添加");
                 state.overlay = None;
             }
             Task::none()
@@ -413,6 +405,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenAddServerModal => {
+            release_agent_dialog(state, "添加弹窗被用户重新打开，本次未添加");
             state.overlay = Some(ActiveOverlay::AddServer(AddServerModalState::default()));
             Task::none()
         }
@@ -517,6 +510,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::RequestDeleteServer(alias) => {
+            release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
             let plan = analyze_server_deletion(&alias);
             state.overlay = Some(ActiveOverlay::ConfirmDelete {
                 alias,
@@ -643,6 +637,10 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             state.agent.toggle_tool(id);
             Task::none()
         }
+        Message::AgentCopyToolOutput(id) => match state.agent.tool_output(id) {
+            Some(full) => iced::clipboard::write(full),
+            None => Task::none(),
+        },
         Message::AgentToggleSettings => {
             state.agent.settings_open = !state.agent.settings_open;
             Task::none()
@@ -689,6 +687,27 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
 fn send_agent(state: &MonitorApp, cmd: AgentCommand) {
     if let Some(ref tx) = state.cmd_tx {
         let _ = tx.send(BackendCommand::Agent(cmd));
+    }
+}
+
+/// If the current overlay is an agent-opened add-server dialog, report back to the agent
+/// (last failure if any, otherwise `reason`) and detach it, before the overlay is replaced.
+fn release_agent_dialog(state: &mut MonitorApp, reason: &str) {
+    let report = match state.overlay {
+        Some(ActiveOverlay::AddServer(ref mut f)) => f
+            .agent_request_id
+            .take()
+            .map(|rid| (rid, f.last_error.clone().unwrap_or_else(|| reason.to_string()))),
+        _ => None,
+    };
+    if let Some((request_id, msg)) = report {
+        send_agent(
+            state,
+            AgentCommand::AddServerResult {
+                request_id,
+                result: Err(msg),
+            },
+        );
     }
 }
 
@@ -857,12 +876,16 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
                     f.is_submitting = false;
                     f.password.clear();
+                    f.last_error = Some(err.clone());
                     f.error_text = Some(err);
                 }
                 Task::none()
             }
         },
         BackendEvent::ServerDeleted { alias, result } => {
+            if matches!(state.overlay, Some(ActiveOverlay::AddServer(_))) {
+                release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
+            }
             state.overlay = None;
             match result {
                 Ok(msg) => {
@@ -902,6 +925,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 return Task::none();
             }
             let alias_manually_edited = alias.is_some();
+            release_agent_dialog(state, "添加弹窗被新的添加请求替换");
             state.overlay = Some(ActiveOverlay::AddServer(AddServerModalState {
                 alias: alias.unwrap_or_else(|| derive_default_alias(&host)),
                 alias_manually_edited,
@@ -915,6 +939,19 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             Task::none()
         }
         BackendEvent::Agent(ev) => {
+            if matches!(ev, AgentEvent::Busy(false)) {
+                // The turn is over (finished or stopped): an agent dialog has nobody to report to.
+                let close = match state.overlay {
+                    Some(ActiveOverlay::AddServer(ref mut f)) if f.agent_request_id.is_some() => {
+                        f.agent_request_id = None;
+                        !f.is_submitting
+                    }
+                    _ => false,
+                };
+                if close {
+                    state.overlay = None;
+                }
+            }
             state.agent.apply(ev);
             Task::none()
         }

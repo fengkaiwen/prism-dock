@@ -89,7 +89,20 @@ struct Shared {
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
     busy: AtomicBool,
+    /// Bumped by `Reset`; a turn only writes its history back if this is unchanged.
+    generation: AtomicU64,
     cancel_tx: Mutex<watch::Sender<bool>>,
+}
+
+/// Releases `busy` and notifies the UI even if the turn task panics.
+struct TurnGuard(Arc<Shared>);
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::SeqCst);
+        self.0.emit(AgentEvent::Busy(false));
+        self.0.emit(AgentEvent::TurnFinished);
+    }
 }
 
 impl Shared {
@@ -127,6 +140,7 @@ pub(crate) fn spawn_agent_runtime_with(
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         busy: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
         cancel_tx: Mutex::new(cancel_tx),
     });
     shared.emit(AgentEvent::SettingsLoaded { settings, key_configured: api_key.is_some() });
@@ -142,11 +156,9 @@ pub(crate) fn spawn_agent_runtime_with(
                     let _ = shared.cancel_tx.lock().unwrap().send_replace(false);
                     let sh = shared.clone();
                     tokio::spawn(async move {
+                        let _guard = TurnGuard(sh.clone());
                         sh.emit(AgentEvent::Busy(true));
                         run_turn(&sh, text).await;
-                        sh.busy.store(false, Ordering::SeqCst);
-                        sh.emit(AgentEvent::Busy(false));
-                        sh.emit(AgentEvent::TurnFinished);
                     });
                 }
                 AgentCommand::Confirm { request_id, approve } => {
@@ -164,6 +176,7 @@ pub(crate) fn spawn_agent_runtime_with(
                 }
                 AgentCommand::Reset => {
                     let _ = shared.cancel_tx.lock().unwrap().send_replace(true);
+                    shared.generation.fetch_add(1, Ordering::SeqCst);
                     shared.history.lock().unwrap().clear();
                 }
                 AgentCommand::SaveSettings { mut settings, api_key } => {
@@ -250,17 +263,15 @@ async fn run_turn(sh: &Arc<Shared>, text: String) {
     };
     let mut cancel = sh.cancel_rx();
     let tools: Vec<Arc<ToolDefinition>> = tool_definitions().into_iter().map(Arc::new).collect();
-    let rollback_len = {
-        let mut h = sh.history.lock().unwrap();
-        let len = h.len();
-        h.push(Arc::new(Message::user(text)));
-        len
-    };
+    let generation = sh.generation.load(Ordering::SeqCst);
+    // Work on a private copy; commit only on success so cancel/error/reset never leave
+    // a dangling tool-call message in the shared history.
+    let mut local = sh.history.lock().unwrap().clone();
+    local.push(Arc::new(Message::user(text)));
 
-    let ok = turn_loop(sh, model.as_ref(), &tools, &mut cancel).await;
-    if !ok {
-        // Keep history valid for the next request: drop the unfinished exchange.
-        sh.history.lock().unwrap().truncate(rollback_len);
+    let ok = turn_loop(sh, model.as_ref(), &tools, &mut cancel, &mut local).await;
+    if ok && sh.generation.load(Ordering::SeqCst) == generation {
+        *sh.history.lock().unwrap() = local;
     }
 }
 
@@ -270,6 +281,7 @@ async fn turn_loop(
     model: &dyn ChatModel,
     tools: &[Arc<ToolDefinition>],
     cancel: &mut watch::Receiver<bool>,
+    history: &mut Vec<Arc<Message>>,
 ) -> bool {
     for _ in 0..MAX_MODEL_CALLS {
         if *cancel.borrow() {
@@ -277,8 +289,9 @@ async fn turn_loop(
             return false;
         }
         let server_list = format_server_list(&*sh.deps.snapshots.read().await);
-        let history = sh.history.lock().unwrap().clone();
-        let (last, prev) = history.split_last().expect("history has the user prompt");
+        let Some((last, prev)) = history.split_last() else {
+            return false;
+        };
         let req = CompletionRequest::new(Message::from(last.clone()))
             .messages(prev.iter().cloned())
             .preamble(system_prompt(&server_list))
@@ -304,8 +317,11 @@ async fn turn_loop(
             sh.emit(AgentEvent::AssistantText { text: text.trim().to_string() });
         }
         let calls: Vec<_> = resp.tool_calls().cloned().collect();
+        if text.trim().is_empty() && calls.is_empty() {
+            sh.emit(AgentEvent::Notice { text: "模型返回了空回复。".into(), is_error: true });
+        }
         match resp.message() {
-            Some(m) => sh.history.lock().unwrap().push(Arc::new(m)),
+            Some(m) => history.push(Arc::new(m)),
             None if calls.is_empty() => return true,
             None => {}
         }
@@ -317,7 +333,11 @@ async fn turn_loop(
         for call in &calls {
             let name = call.function.name.as_str().to_string();
             let args = call.function.arguments_value();
-            let output = execute_tool(sh, &name, &args, cancel).await;
+            let output = if let Some(raw) = &call.function.invalid_arguments {
+                format!("工具参数不是合法的 JSON 对象，未执行：{}", truncate_middle(raw, 500))
+            } else {
+                execute_tool(sh, &name, &args, cancel).await
+            };
             if *cancel.borrow() {
                 sh.emit(AgentEvent::Notice { text: "已停止。".into(), is_error: false });
                 return false;
@@ -325,7 +345,7 @@ async fn turn_loop(
             let for_model = truncate_middle(&redact_secrets(&output), MODEL_OUTPUT_LIMIT);
             results.push(call.result(vec![ToolResultContent::text(for_model)]));
         }
-        sh.history.lock().unwrap().push(Arc::new(Message::tool_results(results)));
+        history.push(Arc::new(Message::tool_results(results)));
     }
     sh.emit(AgentEvent::Notice {
         text: format!("已达到单次最多 {} 次模型调用，停止本轮。", MAX_MODEL_CALLS),
@@ -379,6 +399,11 @@ async fn execute_tool(
             ("auto", ok, out, exit)
         }
         Tier::Confirm => {
+            if let Some(err) = precheck_target(sh, &inv).await {
+                sh.emit(AgentEvent::ToolFinished { call_id, ok: false, output: err.clone() });
+                append_audit(&AuditRecord::new(inv.alias(), name, args, "error", None, &err));
+                return err;
+            }
             let req = build_confirm(sh, &inv, command.as_deref(), args);
             let rid = req.request_id;
             let (tx, rx) = oneshot::channel();
@@ -420,6 +445,22 @@ async fn execute_tool(
     sh.emit(AgentEvent::ToolFinished { call_id, ok, output: output.clone() });
     append_audit(&AuditRecord::new(inv.alias(), name, args, decision, exit, &output));
     output
+}
+
+/// Refuse to ask the user to approve something that cannot run (unknown alias / offline host).
+async fn precheck_target(sh: &Arc<Shared>, inv: &ToolInvocation) -> Option<String> {
+    let alias = inv.alias()?;
+    let snaps = sh.deps.snapshots.read().await;
+    let Some(node) = snaps.get(alias) else {
+        let names: Vec<&str> = snaps.keys().map(|k| k.as_str()).collect();
+        return Some(format!("找不到服务器别名 `{}`，未执行。可用别名: {}", alias, names.join(", ")));
+    };
+    let needs_online = !matches!(inv, ToolInvocation::DeleteServer { .. });
+    let online = node.connection.as_ref().map(|c| c.is_online()).unwrap_or(false);
+    if needs_online && !online {
+        return Some(format!("服务器 `{}` 当前不在线，无法执行该操作（未弹出确认）。", alias));
+    }
+    None
 }
 
 fn build_confirm(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>, args: &serde_json::Value) -> ConfirmRequest {
@@ -472,7 +513,7 @@ async fn remote(sh: &Arc<Shared>, alias: &str, cmd: &str, timeout: u64, cancel: 
         return (false, format!("服务器 `{}` 当前不在线（或别名不存在），无法执行远程命令。", alias), None);
     };
     match run_remote(entry.handle.as_ref(), cmd, timeout, cancel.clone()).await {
-        Ok(out) => (out.exit_code == Some(0) && !out.timed_out && !out.cancelled, out.to_model_text(), out.exit_code),
+        Ok(out) => (out.exit_code == Some(0) && !out.timed_out && !out.cancelled, out.to_text(None), out.exit_code),
         Err(e) => (false, e, None),
     }
 }
@@ -539,13 +580,24 @@ mod tests {
     struct FakeModel {
         script: Mutex<VecDeque<CompletionResponse>>,
         seen: Arc<Mutex<Vec<CompletionRequest>>>,
+        delay_ms: u64,
+        panic_on_call: bool,
     }
 
     impl ChatModel for FakeModel {
         fn complete(&self, req: CompletionRequest) -> BoxFuture<'static, Result<CompletionResponse, String>> {
+            if self.panic_on_call {
+                panic!("simulated model panic");
+            }
             self.seen.lock().unwrap().push(req);
             let next = self.script.lock().unwrap().pop_front();
-            Box::pin(async move { next.ok_or_else(|| "script exhausted".to_string()) })
+            let delay = self.delay_ms;
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                next.ok_or_else(|| "script exhausted".to_string())
+            })
         }
     }
 
@@ -569,12 +621,34 @@ mod tests {
     }
 
     fn harness(script: Vec<CompletionResponse>, key: Option<&str>) -> Harness {
+        harness_with(script, key, 0, false)
+    }
+
+    fn harness_with(script: Vec<CompletionResponse>, key: Option<&str>, delay_ms: u64, panic_on_call: bool) -> Harness {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (bc_tx, _bc_rx) = mpsc::unbounded_channel();
         let mut snaps = BTreeMap::new();
-        snaps.insert("web".to_string(), NodeSnapshot::default());
+        snaps.insert(
+            "web".to_string(),
+            NodeSnapshot {
+                connection: Some(crate::model::ConnectionState::Online { rtt_ms: 1, connected_at: "0".into() }),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "db".to_string(),
+            NodeSnapshot {
+                connection: Some(crate::model::ConnectionState::Offline { detail: "down".into() }),
+                ..Default::default()
+            },
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let model: Arc<dyn ChatModel> = Arc::new(FakeModel { script: Mutex::new(script.into()), seen: seen.clone() });
+        let model: Arc<dyn ChatModel> = Arc::new(FakeModel {
+            script: Mutex::new(script.into()),
+            seen: seen.clone(),
+            delay_ms,
+            panic_on_call,
+        });
         let factory: ModelFactory = Arc::new(move |_, _| Ok(model.clone()));
         let deps = AgentDeps {
             snapshots: Arc::new(RwLock::new(snaps)),
@@ -658,6 +732,55 @@ mod tests {
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1].chat_history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reset_mid_turn_keeps_history_valid() {
+        let mut h = harness_with(
+            vec![call("c1", "list_servers", serde_json::json!({})), text("after"), text("fresh")],
+            Some("k"),
+            150,
+            false,
+        );
+        h.cmd.send(AgentCommand::Prompt { text: "first".into() }).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.cmd.send(AgentCommand::Reset).unwrap();
+        let _ = collect_until_finished(&mut h, |_, _| {}).await;
+        h.cmd.send(AgentCommand::Prompt { text: "second".into() }).unwrap();
+        let _ = collect_until_finished(&mut h, |_, _| {}).await;
+        let seen = h.seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        // system + only the new user message: nothing from the reset turn leaked back.
+        assert_eq!(last.chat_history.len(), 2, "{:?}", last.chat_history);
+    }
+
+    #[tokio::test]
+    async fn panic_in_turn_releases_busy() {
+        let mut h = harness_with(vec![], Some("k"), 0, true);
+        h.cmd.send(AgentCommand::Prompt { text: "boom".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Busy(false))));
+        // A second prompt is accepted (not rejected as "still busy").
+        h.cmd.send(AgentCommand::Prompt { text: "again".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("仍在处理"))));
+    }
+
+    #[tokio::test]
+    async fn confirm_skipped_for_offline_or_unknown_target() {
+        let mut h = harness(
+            vec![
+                call("c1", "run_shell", serde_json::json!({"alias": "db", "command": "uptime", "reason": "r"})),
+                call("c2", "container_action", serde_json::json!({"alias": "nope", "container": "x", "action": "stop"})),
+                text("done"),
+            ],
+            Some("k"),
+        );
+        h.cmd.send(AgentCommand::Prompt { text: "x".into() }).unwrap();
+        let evs = collect_until_finished(&mut h, |_, _| {}).await;
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::ConfirmRequest(_))));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: false, output, .. } if output.contains("不在线"))));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: false, output, .. } if output.contains("找不到"))));
     }
 
     #[tokio::test]
