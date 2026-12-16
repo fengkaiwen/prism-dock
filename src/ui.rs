@@ -142,11 +142,66 @@ pub struct ToastBanner {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LayoutMetrics {
+    sidebar_w: f32,
+    agent_w: f32,
+    main_w: f32,
+    compact_header: bool,
+    stack_toolbar: bool,
+    short_tabs: bool,
+    hw_cols: usize,
+    stack_card_header: bool,
+    compact_ports: bool,
+}
+
+impl LayoutMetrics {
+    fn compute(win_w: f32, agent_open: bool) -> Self {
+        let win_w = win_w.max(640.0);
+        let sidebar_w = if win_w >= 1200.0 {
+            272.0
+        } else if win_w >= 940.0 {
+            236.0
+        } else {
+            208.0
+        };
+        let agent_w = if !agent_open {
+            0.0
+        } else if win_w >= 1360.0 {
+            400.0
+        } else if win_w >= 1100.0 {
+            340.0
+        } else {
+            ((win_w - 24.0 - sidebar_w - 24.0) * 0.44).clamp(240.0, 320.0)
+        };
+        let outer_and_gaps = 24.0 + 12.0 + if agent_open { 12.0 } else { 0.0 };
+        let main_w = (win_w - outer_and_gaps - sidebar_w - agent_w).max(240.0);
+        let hw_cols = if main_w < 640.0 { 1 } else { 2 };
+        let card_w = if hw_cols == 2 {
+            (main_w - 12.0) * 0.5
+        } else {
+            main_w
+        };
+        Self {
+            sidebar_w,
+            agent_w,
+            main_w,
+            compact_header: main_w < 840.0,
+            stack_toolbar: main_w < 740.0,
+            short_tabs: main_w < 500.0,
+            hw_cols,
+            stack_card_header: card_w < 430.0,
+            compact_ports: main_w < 700.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     NoOp,
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
+    WindowResized(Size),
     StartWindowDrag,
     StartWindowResize(window::Direction),
     TrafficCloseClicked,
@@ -208,6 +263,7 @@ pub struct MonitorApp {
     pub prefs: UiPreferences,
     _native_tray: MainThreadTrayGuard,
     main_window: Option<window::Id>,
+    window_size: Size,
     cmd_tx: Option<UnboundedSender<BackendCommand>>,
     server_order: Vec<String>,
     nodes: HashMap<String, NodeViewState>,
@@ -241,6 +297,7 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         prefs,
         _native_tray: native_tray,
         main_window: Some(win_id),
+        window_size: Size::new(1440.0, 900.0),
         cmd_tx: None,
         server_order: Vec::new(),
         nodes: HashMap::new(),
@@ -279,6 +336,7 @@ pub fn daemon_style(state: &MonitorApp, _theme: &Theme) -> iced::theme::Style {
 pub fn subscription(_state: &MonitorApp) -> Subscription<Message> {
     Subscription::batch([
         window::close_requests().map(Message::WindowCloseRequested),
+        window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
         Subscription::run(start_backend_stream).map(Message::Backend),
     ])
 }
@@ -302,6 +360,10 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 state.main_window = None;
             }
             window::close(id)
+        }
+        Message::WindowResized(size) => {
+            state.window_size = size;
+            Task::none()
         }
         Message::StartWindowDrag => {
             if let Some(id) = state.main_window {
@@ -985,27 +1047,35 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
 
 pub fn view(state: &MonitorApp, _window: window::Id) -> Element<'_, Message> {
     let pal = GlassPalette::resolve(&state.prefs);
+    let layout = LayoutMetrics::compute(state.window_size.width, state.agent.open);
 
     // Z0: Liquid Glass ambient backdrop + GPUI Kit architectural micro-grid
     let backdrop = canvas(LiquidGlassBackdrop { palette: pal })
         .width(Length::Fill)
         .height(Length::Fill);
 
-    // Z1: Inset floating two-island desktop workspace (12px outer margin)
-    let sidebar = view_sidebar_island(state, pal);
-    let workspace = view_main_workspace(state, pal);
+    // Z1: Inset floating island desktop workspace (12px outer margin)
+    let sidebar = view_sidebar_island(state, layout, pal);
+    let workspace = view_main_workspace(state, layout, pal);
 
     let mut island_row = row![sidebar, workspace]
         .spacing(12)
         .width(Length::Fill)
         .height(Length::Fill);
     if state.agent.open {
-        island_row = island_row.push(view_agent_panel(&state.agent, pal));
+        island_row = island_row.push(view_agent_panel(&state.agent, layout.agent_w, pal));
     }
-    let main_islands = container(island_row)
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    // Drag window from any non-interactive blank area across the entire window.
+    // Child controls (buttons, inputs, sliders, scrollbars, inner titlebars) capture
+    // left-press first so they remain completely unaffected.
+    let main_islands = mouse_area(
+        container(island_row)
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true),
+    )
+    .on_press(Message::StartWindowDrag);
 
     // Z2: Frameless 8-direction invisible perimeter resize handles
     // (On Windows, native Win32 WM_NCHITTEST subclassing handles all 8 edges & corners at the
@@ -1043,13 +1113,18 @@ pub fn view(state: &MonitorApp, _window: window::Id) -> Element<'_, Message> {
     }
 }
 
-fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+fn view_sidebar_island(
+    state: &MonitorApp,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let online_count = state
         .nodes
         .values()
         .filter(|n| n.connection.is_online())
         .count();
     let total_count = state.server_order.len();
+    let narrow_sidebar = layout.sidebar_w < 240.0;
 
     let traffic_lights = row![
         traffic_dot_button(
@@ -1068,16 +1143,17 @@ fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
             Message::TrafficMaximizeClicked
         ),
     ]
-    .spacing(7)
+    .spacing(if narrow_sidebar { 5 } else { 7 })
     .align_y(Alignment::Center);
 
     let eyebrow = row![
         traffic_lights,
-        space::horizontal().width(Length::Fixed(6.0)),
+        space::horizontal().width(Length::Fixed(if narrow_sidebar { 2.0 } else { 6.0 })),
         text("PrismDock")
-            .size(13.5)
+            .size(if narrow_sidebar { 12.0 } else { 13.5 })
             .color(pal.fg)
-            .font(MONO_FONT),
+            .font(MONO_FONT)
+            .wrapping(text::Wrapping::None),
         space::horizontal(),
         tinted_pill(
             format!("{}/{} 在线", online_count, total_count),
@@ -1089,11 +1165,16 @@ fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
             pal
         ),
     ]
-    .spacing(5)
+    .spacing(4)
     .align_y(Alignment::Center);
 
     let cta_row = row![
-        primary_filled_button("+ 新建配对服务器", Message::OpenAddServerModal, pal, true),
+        primary_filled_button(
+            if narrow_sidebar { "+ 新建服务器" } else { "+ 新建配对服务器" },
+            Message::OpenAddServerModal,
+            pal,
+            true
+        ),
         ghost_border_button("⟳", Message::ReloadConfigClicked, pal.fg_secondary, pal),
     ]
     .spacing(6)
@@ -1102,7 +1183,7 @@ fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
     let header = mouse_area(
         column![eyebrow, cta_row]
             .spacing(10)
-            .padding(Padding::from([14, 14])),
+            .padding(Padding::from(if narrow_sidebar { [12, 10] } else { [14, 14] })),
     )
     .on_press(Message::StartWindowDrag)
     .on_double_click(Message::TrafficMaximizeClicked);
@@ -1170,9 +1251,10 @@ fn view_sidebar_island(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
             glass_divider(pal),
             footer,
         ]
-        .width(Length::Fixed(288.0))
+        .width(Length::Fixed(layout.sidebar_w))
         .height(Length::Fill),
     )
+    .clip(true)
     .style(move |_t| container::Style {
         background: Some(Background::Color(pal.sidebar_bg)),
         border: Border {
@@ -1205,9 +1287,16 @@ fn view_sidebar_node_card<'a>(
 
     let mut top_row = row![
         text("●").size(11).color(dot_color),
-        text(&node.config.alias).size(13.5).color(pal.fg),
-        space::horizontal(),
-        text(status_text).size(11).color(dot_color).font(MONO_FONT),
+        text(&node.config.alias)
+            .size(13.5)
+            .color(pal.fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        text(status_text)
+            .size(11)
+            .color(dot_color)
+            .font(MONO_FONT)
+            .wrapping(text::Wrapping::None),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1216,7 +1305,12 @@ fn view_sidebar_node_card<'a>(
     if !is_online && !is_connecting {
         let del_alias = node.config.alias.clone();
         top_row = top_row.push(
-            button(text("删除").size(10.5).color(pal.destructive))
+            button(
+                text("删除")
+                    .size(10.5)
+                    .color(pal.destructive)
+                    .wrapping(text::Wrapping::None),
+            )
                 .padding([2, 7])
                 .on_press(Message::RequestDeleteServer(del_alias))
                 .style(move |_t, st| {
@@ -1245,7 +1339,8 @@ fn view_sidebar_node_card<'a>(
     ))
     .size(11)
     .color(pal.fg_secondary)
-    .font(MONO_FONT);
+    .font(MONO_FONT)
+    .wrapping(text::Wrapping::WordOrGlyph);
 
     let mut card_col = column![top_row, addr_line].spacing(4);
 
@@ -1359,7 +1454,11 @@ fn view_sidebar_node_card<'a>(
         .into()
 }
 
-fn view_main_workspace(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+fn view_main_workspace(
+    state: &MonitorApp,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let mut col = Column::new()
         .spacing(10)
         .width(Length::Fill)
@@ -1399,7 +1498,7 @@ fn view_main_workspace(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
         );
     }
 
-    let top_header = view_floating_header_bar(state, pal);
+    let top_header = view_floating_header_bar(state, layout, pal);
     col = col.push(top_header);
 
     let Some(ref sel_alias) = state.selected_alias else {
@@ -1427,34 +1526,83 @@ fn view_main_workspace(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Mes
         return col.into();
     };
 
-    let sub_bar = view_segmented_toolbar(node, state.active_tab, &state.search_query, pal);
+    let sub_bar = view_segmented_toolbar(node, state.active_tab, &state.search_query, layout, pal);
     col = col.push(sub_bar);
 
     let main_body: Element<'_, Message> = if !node.connection.is_online() {
         view_offline_diagnostic(node, pal)
     } else {
         match state.active_tab {
-            WorkspaceTab::Overview => view_overview_tab(node, &state.search_query, pal),
-            WorkspaceTab::Containers => view_containers_only_tab(node, &state.search_query, pal),
-            WorkspaceTab::Ports => view_ports_only_tab(node, &state.search_query, pal),
+            WorkspaceTab::Overview => view_overview_tab(node, &state.search_query, layout, pal),
+            WorkspaceTab::Containers => {
+                view_containers_only_tab(node, &state.search_query, layout, pal)
+            }
+            WorkspaceTab::Ports => view_ports_only_tab(node, &state.search_query, layout, pal),
         }
     };
     col = col.push(main_body);
 
     if let Some(ref drawer) = state.log_drawer {
-        col = col.push(view_log_drawer(drawer, pal));
+        col = col.push(view_log_drawer(drawer, layout, pal));
     }
 
-    col.into()
+    container(col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
 }
 
-fn view_floating_header_bar(state: &MonitorApp, pal: GlassPalette) -> Element<'_, Message> {
+fn view_floating_header_bar(
+    state: &MonitorApp,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let selected_node = state
         .selected_alias
         .as_ref()
         .and_then(|a| state.nodes.get(a));
 
-    let left_info: Element<'_, Message> = if let Some(node) = selected_node {
+    let mode_toggle_label = if layout.compact_header {
+        if pal.is_light { "☀ 亮色" } else { "🌙 暗色" }
+    } else if pal.is_light {
+        "☀ 亮色模式"
+    } else {
+        "🌙 暗色模式"
+    };
+
+    let mut right_controls = Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(ghost_border_button(
+            if state.agent.open { "✦ 收起助手" } else { "✦ 运维助手" },
+            Message::ToggleAgentPanel,
+            pal.primary,
+            pal,
+        ))
+        .push(ghost_border_button(
+            mode_toggle_label,
+            Message::ToggleLightDarkClicked,
+            pal.fg,
+            pal,
+        ));
+
+    if let Some(node) = selected_node {
+        right_controls = right_controls.push(ghost_border_button(
+            "重连",
+            Message::ReconnectClicked(node.config.alias.clone()),
+            pal.fg_secondary,
+            pal,
+        ));
+        right_controls = right_controls.push(ghost_border_button(
+            if layout.compact_header { "删除" } else { "删除节点" },
+            Message::RequestDeleteServer(node.config.alias.clone()),
+            pal.destructive,
+            pal,
+        ));
+    }
+
+    let header_inner: Element<'_, Message> = if let Some(node) = selected_node {
         let status_col = if node.connection.is_online() {
             pal.success
         } else if matches!(node.connection, ConnectionState::Connecting) {
@@ -1480,72 +1628,83 @@ fn view_floating_header_bar(state: &MonitorApp, pal: GlassPalette) -> Element<'_
                 node.config.comment_note.as_deref().unwrap_or("")
             )
         };
-
-        column![
-            row![
-                text(&node.config.alias).size(18).color(pal.fg),
-                tinted_pill(node.connection.short_label(), status_col, pal),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text(meta).size(11.5).color(pal.fg_secondary),
+        let title_row = row![
+            text(&node.config.alias)
+                .size(if layout.compact_header { 16.0 } else { 18.0 })
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            tinted_pill(node.connection.short_label(), status_col, pal),
         ]
-        .spacing(3)
-        .into()
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let meta_line = text(meta)
+            .size(11.5)
+            .color(pal.fg_secondary)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph);
+
+        if layout.compact_header {
+            // Stack meta underneath so long OS names never squeeze or clip action buttons.
+            let top_bar: Element<'_, Message> = if layout.main_w < 540.0 {
+                column![title_row, right_controls.wrap().vertical_spacing(6)]
+                    .spacing(6)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                row![title_row, space::horizontal(), right_controls]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
+            };
+            column![top_bar, meta_line]
+                .spacing(5)
+                .width(Length::Fill)
+                .into()
+        } else {
+            let left_info = column![title_row, meta_line]
+                .spacing(3)
+                .width(Length::Fill);
+            row![left_info, right_controls]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+        }
     } else {
-        text("多服务器实时监控中心").size(16).color(pal.fg).into()
+        let title = text("多服务器实时监控中心")
+            .size(16)
+            .color(pal.fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph);
+        if layout.main_w < 520.0 {
+            column![title, right_controls.wrap().vertical_spacing(6)]
+                .spacing(6)
+                .width(Length::Fill)
+                .into()
+        } else {
+            row![title, right_controls]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+        }
     };
 
-    let mode_toggle_label = if pal.is_light {
-        "☀ 亮色模式"
-    } else {
-        "🌙 暗色模式"
-    };
-
-    let mut right_controls = row![
-        ghost_border_button(
-            if state.agent.open { "✦ 收起助手" } else { "✦ 运维助手" },
-            Message::ToggleAgentPanel,
-            pal.primary,
-            pal
-        ),
-        ghost_border_button(mode_toggle_label, Message::ToggleLightDarkClicked, pal.fg, pal)
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    if let Some(node) = selected_node {
-        right_controls = right_controls.push(ghost_border_button(
-            "重连",
-            Message::ReconnectClicked(node.config.alias.clone()),
-            pal.fg_secondary,
-            pal,
-        ));
-        right_controls = right_controls.push(ghost_border_button(
-            "删除节点",
-            Message::RequestDeleteServer(node.config.alias.clone()),
-            pal.destructive,
-            pal,
-        ));
-    }
-
-    let header_card = container(
-        row![left_info, space::horizontal(), right_controls]
-            .spacing(12)
-            .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([11, 16]))
-    .width(Length::Fill)
-    .style(move |_t| container::Style {
-        background: Some(Background::Color(pal.titlebar_bg)),
-        border: Border {
-            color: pal.border,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        shadow: pal.card_shadow(),
-        ..Default::default()
-    });
+    let header_card = container(header_inner)
+        .padding(Padding::from([10, 14]))
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.titlebar_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 14.0.into(),
+            },
+            shadow: pal.card_shadow(),
+            ..Default::default()
+        });
 
     mouse_area(header_card)
         .on_press(Message::StartWindowDrag)
@@ -1557,6 +1716,7 @@ fn view_segmented_toolbar<'a>(
     node: &'a NodeViewState,
     active_tab: WorkspaceTab,
     search_query: &'a str,
+    layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let running_cnt = node
@@ -1568,29 +1728,45 @@ fn view_segmented_toolbar<'a>(
     let total_cnt = node.topology.containers.len();
     let port_cnt = node.topology.host_ports.len();
 
-    // Apple / GPUI Kit inset segmented pill track
+    let (tab_overview, tab_containers, tab_ports) = if layout.short_tabs {
+        (
+            "全景".to_string(),
+            format!("容器 ({}/{})", running_cnt, total_cnt),
+            format!("端口 ({})", port_cnt),
+        )
+    } else {
+        (
+            "全景监控大盘".to_string(),
+            format!("容器与运行服务 ({}/{})", running_cnt, total_cnt),
+            format!("宿主机端口全景 ({})", port_cnt),
+        )
+    };
+
+    // Apple / GPUI Kit inset segmented pill track (wraps cleanly if the window is very narrow)
     let seg_track = container(
         row![
             segmented_pill_item(
-                "全景监控大盘",
+                tab_overview,
                 active_tab == WorkspaceTab::Overview,
                 Message::SwitchTab(WorkspaceTab::Overview),
                 pal
             ),
             segmented_pill_item(
-                format!("容器与运行服务 ({}/{})", running_cnt, total_cnt),
+                tab_containers,
                 active_tab == WorkspaceTab::Containers,
                 Message::SwitchTab(WorkspaceTab::Containers),
                 pal
             ),
             segmented_pill_item(
-                format!("宿主机端口全景 ({})", port_cnt),
+                tab_ports,
                 active_tab == WorkspaceTab::Ports,
                 Message::SwitchTab(WorkspaceTab::Ports),
                 pal
             ),
         ]
-        .spacing(4),
+        .spacing(4)
+        .wrap()
+        .vertical_spacing(4),
     )
     .padding(3)
     .style(move |_t| container::Style {
@@ -1603,18 +1779,27 @@ fn view_segmented_toolbar<'a>(
         ..Default::default()
     });
 
-    let search = styled_text_input(
+    let search_input = styled_text_input(
         "筛选容器 / 服务类型 / 端口 / 进程...",
         search_query,
         Message::SearchFilterChanged,
         false,
         pal,
-    )
-    .width(Length::Fixed(280.0));
+    );
 
-    row![seg_track, space::horizontal(), search]
-        .align_y(Alignment::Center)
-        .into()
+    if layout.stack_toolbar {
+        column![seg_track, search_input.width(Length::Fill)]
+            .spacing(8)
+            .width(Length::Fill)
+            .into()
+    } else {
+        let search_w = (layout.main_w - 490.0).clamp(180.0, 280.0);
+        row![seg_track, space::horizontal(), search_input.width(Length::Fixed(search_w))]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+    }
 }
 
 fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
@@ -1714,13 +1899,14 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
 fn view_overview_tab<'a>(
     node: &'a NodeViewState,
     query: &'a str,
+    layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    let hw_grid = view_hardware_four_grid(node, pal);
-    let disks_bar = view_disks_strip(node, pal);
-    let gpu_sec = view_gpu_section(node, pal);
-    let services_sec = view_containers_section(node, query, pal);
-    let ports_sec = view_ports_section(node, query, Some(18), pal);
+    let hw_grid = view_hardware_four_grid(node, layout, pal);
+    let disks_bar = view_disks_strip(node, layout, pal);
+    let gpu_sec = view_gpu_section(node, layout, pal);
+    let services_sec = view_containers_section(node, query, layout, pal);
+    let ports_sec = view_ports_section(node, query, Some(18), layout, pal);
 
     scrollable(
         column![hw_grid, disks_bar, gpu_sec, services_sec, ports_sec]
@@ -1735,10 +1921,11 @@ fn view_overview_tab<'a>(
 fn view_containers_only_tab<'a>(
     node: &'a NodeViewState,
     query: &'a str,
+    layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     scrollable(
-        column![view_containers_section(node, query, pal)]
+        column![view_containers_section(node, query, layout, pal)]
             .spacing(12)
             .padding(Padding::from([2, 4]))
             .width(Length::Fill),
@@ -1750,10 +1937,11 @@ fn view_containers_only_tab<'a>(
 fn view_ports_only_tab<'a>(
     node: &'a NodeViewState,
     query: &'a str,
+    layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     scrollable(
-        column![view_ports_section(node, query, None, pal)]
+        column![view_ports_section(node, query, None, layout, pal)]
             .spacing(12)
             .padding(Padding::from([2, 4]))
             .width(Length::Fill),
@@ -1762,7 +1950,11 @@ fn view_ports_only_tab<'a>(
     .into()
 }
 
-fn view_hardware_four_grid(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+fn view_hardware_four_grid(
+    node: &NodeViewState,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let latest = node.history.latest();
 
     let (cpu_val, cpu_sub) = if let Some(s) = latest {
@@ -1860,54 +2052,61 @@ fn view_hardware_four_grid(node: &NodeViewState, pal: GlassPalette) -> Element<'
         ("读 0 B/s  写 0 B/s".to_string(), "等待采样...".to_string())
     };
 
-    column![
-        row![
-            chart_card(
-                "CPU 处理器占用",
-                cpu_val,
-                cpu_sub,
-                pal.data_1,
-                &node.history.samples,
-                ChartKind::Cpu,
-                pal
-            ),
-            chart_card(
-                "内存与交换区 (RAM)",
-                mem_val,
-                mem_sub,
-                pal.data_5,
-                &node.history.samples,
-                ChartKind::Memory,
-                pal
-            ),
+    let c_cpu = chart_card(
+        "CPU 处理器占用",
+        cpu_val,
+        cpu_sub,
+        pal.data_1,
+        &node.history.samples,
+        ChartKind::Cpu,
+        layout.stack_card_header,
+        pal,
+    );
+    let c_mem = chart_card(
+        "内存与交换区 (RAM)",
+        mem_val,
+        mem_sub,
+        pal.data_5,
+        &node.history.samples,
+        ChartKind::Memory,
+        layout.stack_card_header,
+        pal,
+    );
+    let c_net = chart_card(
+        "网络实时带宽 (下行 / 上行)",
+        net_val,
+        net_sub,
+        pal.data_3,
+        &node.history.samples,
+        ChartKind::Network,
+        layout.stack_card_header,
+        pal,
+    );
+    let c_disk = chart_card(
+        "磁盘块设备 IO 吞吐 (读 / 写)",
+        disk_val,
+        disk_sub,
+        pal.data_4,
+        &node.history.samples,
+        ChartKind::DiskIo,
+        layout.stack_card_header,
+        pal,
+    );
+
+    if layout.hw_cols == 1 {
+        column![c_cpu, c_mem, c_net, c_disk]
+            .spacing(12)
+            .width(Length::Fill)
+            .into()
+    } else {
+        column![
+            row![c_cpu, c_mem].spacing(12).width(Length::Fill),
+            row![c_net, c_disk].spacing(12).width(Length::Fill),
         ]
         .spacing(12)
-        .width(Length::Fill),
-        row![
-            chart_card(
-                "网络实时带宽 (下行 / 上行)",
-                net_val,
-                net_sub,
-                pal.data_3,
-                &node.history.samples,
-                ChartKind::Network,
-                pal
-            ),
-            chart_card(
-                "磁盘块设备 IO 吞吐 (读 / 写)",
-                disk_val,
-                disk_sub,
-                pal.data_4,
-                &node.history.samples,
-                ChartKind::DiskIo,
-                pal
-            ),
-        ]
-        .spacing(12)
-        .width(Length::Fill),
-    ]
-    .spacing(12)
-    .into()
+        .width(Length::Fill)
+        .into()
+    }
 }
 
 fn chart_card<'a>(
@@ -1917,6 +2116,7 @@ fn chart_card<'a>(
     accent: Color,
     samples: &'a VecDeque<crate::model::HostMetricsSample>,
     kind: ChartKind,
+    stack_header: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let chart = canvas(MetricAreaChart {
@@ -1928,26 +2128,48 @@ fn chart_card<'a>(
     .width(Length::Fill)
     .height(Length::Fixed(106.0));
 
+    let label_el = text(label.into())
+        .size(12.5)
+        .color(pal.fg_secondary)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    let val_el = text(big_value)
+        .size(if stack_header { 13.0 } else { 14.0 })
+        .color(accent)
+        .font(MONO_FONT)
+        .wrapping(text::Wrapping::WordOrGlyph);
+
+    let header: Element<'a, Message> = if stack_header {
+        column![label_el, val_el].spacing(2).width(Length::Fill).into()
+    } else {
+        row![label_el, space::horizontal(), val_el]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
     container(
         column![
-            row![
-                text(label.into()).size(12.5).color(pal.fg_secondary),
-                space::horizontal(),
-                text(big_value).size(14).color(accent).font(MONO_FONT),
-            ]
-            .align_y(Alignment::Center),
-            text(subtitle).size(10.5).color(pal.fg_muted),
+            header,
+            text(subtitle)
+                .size(10.5)
+                .color(pal.fg_muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
             chart,
         ]
         .spacing(5),
     )
     .padding(13)
     .width(Length::FillPortion(1))
+    .clip(true)
     .style(move |_t| glass_card_style(pal))
     .into()
 }
 
-fn view_disks_strip(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+fn view_disks_strip(
+    node: &NodeViewState,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let Some(latest) = node.history.latest() else {
         return space::horizontal().into();
     };
@@ -1955,7 +2177,19 @@ fn view_disks_strip(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
         return space::horizontal().into();
     }
 
-    let mut items = Row::new().spacing(12);
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
+    let cols = if latest.disks.len() == 1 || layout.hw_cols == 1 {
+        1
+    } else {
+        2
+    };
+    let card_w = if cols == 2 {
+        (layout.main_w - 12.0) * 0.5
+    } else {
+        layout.main_w
+    };
+    let stack_disk_head = card_w < 460.0;
+
     for d in &latest.disks {
         let pct = d.used_pct();
         let bar_color = if pct >= 88.0 {
@@ -1965,43 +2199,74 @@ fn view_disks_strip(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
         } else {
             pal.success
         };
-        items = items.push(
-            container(
-                column![
-                    row![
-                        text(format!("分区 {}", d.mount_point))
-                            .size(12)
-                            .color(pal.fg)
-                            .font(MONO_FONT),
-                        text(format!("({})", d.device)).size(11).color(pal.fg_muted),
-                        space::horizontal(),
-                        text(format!(
-                            "{} / {} ({:.1}% · 可用 {})",
-                            format_bytes(d.used_bytes),
-                            format_bytes(d.total_bytes),
-                            pct,
-                            format_bytes(d.avail_bytes)
-                        ))
-                        .size(11.5)
-                        .color(bar_color)
-                        .font(MONO_FONT),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    mini_bar(pct, bar_color, pal),
-                ]
-                .spacing(5),
-            )
-            .padding([9, 13])
-            .width(Length::FillPortion(1))
-            .style(move |_t| glass_card_style(pal)),
+        let left = row![
+            text(format!("分区 {}", d.mount_point))
+                .size(12)
+                .color(pal.fg)
+                .font(MONO_FONT)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(format!("({})", d.device))
+                .size(11)
+                .color(pal.fg_muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let right = text(format!(
+            "{} / {} ({:.1}% · 可用 {})",
+            format_bytes(d.used_bytes),
+            format_bytes(d.total_bytes),
+            pct,
+            format_bytes(d.avail_bytes)
+        ))
+        .size(11.5)
+        .color(bar_color)
+        .font(MONO_FONT)
+        .wrapping(text::Wrapping::WordOrGlyph);
+        let head: Element<'_, Message> = if stack_disk_head {
+            column![left, right].spacing(3).into()
+        } else {
+            row![left, space::horizontal(), right]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        cards.push(
+            container(column![head, mini_bar(pct, bar_color, pal)].spacing(5))
+                .padding([9, 13])
+                .width(Length::FillPortion(1))
+                .clip(true)
+                .style(move |_t| glass_card_style(pal))
+                .into(),
         );
     }
 
-    items.width(Length::Fill).into()
+    if cols == 1 {
+        Column::with_children(cards)
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
+    } else {
+        let mut grid = Column::new().spacing(10).width(Length::Fill);
+        let mut iter = cards.into_iter();
+        while let Some(first) = iter.next() {
+            let mut r = Row::new().spacing(12).width(Length::Fill).push(first);
+            if let Some(second) = iter.next() {
+                r = r.push(second);
+            } else {
+                r = r.push(space::horizontal().width(Length::FillPortion(1)));
+            }
+            grid = grid.push(r);
+        }
+        grid.into()
+    }
 }
 
-fn view_gpu_section(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+fn view_gpu_section(
+    node: &NodeViewState,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let Some(latest) = node.history.latest() else {
         return space::horizontal().into();
     };
@@ -2010,25 +2275,31 @@ fn view_gpu_section(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
     }
 
     let vendor = latest.gpus[0].vendor;
-    let mut sec_col = column![row![
-        text("GPU 加速卡").size(15).color(pal.fg),
-        tinted_pill(
-            format!("{} × {}", vendor, latest.gpus.len()),
-            pal.data_2,
-            pal
-        ),
-        space::horizontal(),
-        text(if vendor == "NVIDIA" {
-            "nvidia-smi 无侵入采样 · 进程自动关联容器"
-        } else {
-            "amdgpu sysfs 无侵入采样"
-        })
-        .size(11)
-        .color(pal.fg_muted),
+    let subtitle = if vendor == "NVIDIA" {
+        "nvidia-smi 无侵入采样 · 进程自动关联容器"
+    } else {
+        "amdgpu sysfs 无侵入采样"
+    };
+    let head = column![
+        row![
+            text("GPU 加速卡").size(15).color(pal.fg),
+            tinted_pill(
+                format!("{} × {}", vendor, latest.gpus.len()),
+                pal.data_2,
+                pal
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(4),
+        text(subtitle)
+            .size(11)
+            .color(pal.fg_muted)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center)]
-    .spacing(10);
+    .spacing(3);
+    let mut sec_col = column![head].spacing(10);
 
     let opt_fmt = |v: Option<f32>, unit: &str| -> Option<String> {
         v.map(|x| format!("{:.0}{}", x, unit))
@@ -2067,17 +2338,24 @@ fn view_gpu_section(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
             pal.data_2,
             &node.history.samples,
             ChartKind::Gpu(pos),
+            layout.stack_card_header,
             pal,
         ));
     }
 
     let mut grid = column![].spacing(12);
-    let mut iter = cards.into_iter();
-    while let Some(first) = iter.next() {
-        let second: Element<'_, Message> = iter
-            .next()
-            .unwrap_or_else(|| space::horizontal().width(Length::FillPortion(1)).into());
-        grid = grid.push(row![first, second].spacing(12).width(Length::Fill));
+    if layout.hw_cols == 1 {
+        for card in cards {
+            grid = grid.push(card);
+        }
+    } else {
+        let mut iter = cards.into_iter();
+        while let Some(first) = iter.next() {
+            let second: Element<'_, Message> = iter
+                .next()
+                .unwrap_or_else(|| space::horizontal().width(Length::FillPortion(1)).into());
+            grid = grid.push(row![first, second].spacing(12).width(Length::Fill));
+        }
     }
     sec_col = sec_col.push(grid);
 
@@ -2176,6 +2454,7 @@ fn view_gpu_section(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Mess
 fn view_containers_section<'a>(
     node: &'a NodeViewState,
     query: &'a str,
+    _layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let q = query.trim().to_ascii_lowercase();
@@ -2186,17 +2465,22 @@ fn view_containers_section<'a>(
         .map(|v| format!("Docker v{}", v))
         .unwrap_or_else(|| "Docker Engine".to_string());
 
-    let mut sec_col = column![row![
-        text("容器编排与实时运行服务").size(15).color(pal.fg),
-        tinted_pill(docker_ver, pal.primary, pal),
-        space::horizontal(),
+    let head = column![
+        row![
+            text("容器编排与实时运行服务").size(15).color(pal.fg),
+            tinted_pill(docker_ver, pal.primary, pal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(4),
         text("自动融合 Compose 编排、容器主进程与 Host/映射/内网端口")
             .size(11)
-            .color(pal.fg_muted),
+            .color(pal.fg_muted)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center)]
-    .spacing(10);
+    .spacing(3);
+    let mut sec_col = column![head].spacing(10);
 
     if !node.docker.available {
         let msg = node
@@ -2308,16 +2592,21 @@ fn view_single_container_row<'a>(
         pal.destructive
     };
 
-    let mut header_row = row![
-        text("●").size(11).color(state_color),
-        text(&c.name).size(13.5).color(pal.fg).font(MONO_FONT),
-        tinted_pill(&c.service_role, pal.primary, pal),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let mut left_badges = Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(text("●").size(11).color(state_color))
+        .push(
+            text(&c.name)
+                .size(13.5)
+                .color(pal.fg)
+                .font(MONO_FONT)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .push(tinted_pill(&c.service_role, pal.primary, pal));
 
     if c.network_mode == "host" {
-        header_row = header_row.push(tinted_pill("Host直通网络", pal.warning, pal));
+        left_badges = left_badges.push(tinted_pill("Host直通网络", pal.warning, pal));
     }
     if let Some(ref h) = c.health {
         let hc = if h == "healthy" {
@@ -2325,67 +2614,65 @@ fn view_single_container_row<'a>(
         } else {
             pal.destructive
         };
-        header_row = header_row.push(tinted_pill(format!("健康: {}", h), hc, pal));
+        left_badges = left_badges.push(tinted_pill(format!("健康: {}", h), hc, pal));
     }
 
-    header_row = header_row.push(space::horizontal());
-    header_row = header_row.push(
-        text(format!(
-            "CPU {:>5.1}%  MEM {}/{} ({:.1}%)  NET ↓{} ↑{}  IO 读{} 写{}",
-            c.cpu_pct,
-            format_bytes(c.mem_usage_bytes),
-            format_bytes(c.mem_limit_bytes),
-            c.mem_pct,
-            format_bytes(c.net_rx_bytes),
-            format_bytes(c.net_tx_bytes),
-            format_bytes(c.blk_read_bytes),
-            format_bytes(c.blk_write_bytes)
-        ))
-        .size(11)
-        .color(pal.fg)
-        .font(MONO_FONT),
-    );
-    header_row = header_row.push(ghost_border_button(
-        "实时日志",
-        Message::OpenContainerLogs {
-            alias: alias.to_string(),
-            container_id: c.id.clone(),
-            container_name: c.name.clone(),
-        },
-        pal.primary,
-        pal,
-    ));
+    let header_row = row![
+        container(left_badges.wrap().vertical_spacing(4)).width(Length::Fill),
+        ghost_border_button(
+            "实时日志",
+            Message::OpenContainerLogs {
+                alias: alias.to_string(),
+                container_id: c.id.clone(),
+                container_name: c.name.clone(),
+            },
+            pal.primary,
+            pal,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let metrics_line = text(format!(
+        "CPU {:>5.1}%  ·  MEM {}/{} ({:.1}%)  ·  NET ↓{} ↑{}  ·  IO 读{} 写{}",
+        c.cpu_pct,
+        format_bytes(c.mem_usage_bytes),
+        format_bytes(c.mem_limit_bytes),
+        c.mem_pct,
+        format_bytes(c.net_rx_bytes),
+        format_bytes(c.net_tx_bytes),
+        format_bytes(c.blk_read_bytes),
+        format_bytes(c.blk_write_bytes)
+    ))
+    .size(11)
+    .color(pal.fg)
+    .font(MONO_FONT)
+    .wrapping(text::Wrapping::WordOrGlyph);
 
     let proc_preview: String = c.main_process.chars().take(68).collect();
-    let meta_row = row![
-        text(format!("ID: {}", c.short_id))
-            .size(10.5)
-            .color(pal.fg_muted)
-            .font(MONO_FONT),
-        text("·").size(11).color(pal.fg_muted),
-        text(format!("镜像: {}", c.image))
-            .size(11)
-            .color(pal.fg_secondary)
-            .font(MONO_FONT),
-        text("·").size(11).color(pal.fg_muted),
-        text(format!("主进程: {}", proc_preview))
-            .size(11)
-            .color(pal.fg_secondary)
-            .font(MONO_FONT),
-        space::horizontal(),
-        text(&c.status_text).size(11).color(pal.fg_muted),
-    ]
-    .spacing(7)
-    .align_y(Alignment::Center);
+    let meta_row = text(format!(
+        "ID: {} · 镜像: {} · 主进程: {} · {}",
+        c.short_id, c.image, proc_preview, c.status_text
+    ))
+    .size(11)
+    .color(pal.fg_secondary)
+    .font(MONO_FONT)
+    .wrapping(text::Wrapping::WordOrGlyph);
 
     let ports_row: Element<'a, Message> = if c.ports.is_empty() {
         text("无监听/暴露端口 (纯内部 Worker 或主动外连进程)")
             .size(10.5)
             .color(pal.fg_muted)
+            .wrapping(text::Wrapping::WordOrGlyph)
             .into()
     } else {
         let mut prow = Row::new().spacing(6).align_y(Alignment::Center);
-        prow = prow.push(text("关联端口:").size(11).color(pal.fg_muted));
+        prow = prow.push(
+            text("关联端口:")
+                .size(11)
+                .color(pal.fg_muted)
+                .wrapping(text::Wrapping::None),
+        );
         for p in c.ports.iter().take(9) {
             let p_color = exposure_color(p.exposure, pal);
             prow = prow.push(tinted_pill(
@@ -2401,12 +2688,13 @@ fn view_single_container_row<'a>(
                     .color(pal.fg_muted),
             );
         }
-        prow.into()
+        prow.wrap().vertical_spacing(4).into()
     };
 
-    container(column![header_row, meta_row, ports_row].spacing(5))
+    container(column![header_row, metrics_line, meta_row, ports_row].spacing(5))
         .padding([9, 12])
         .width(Length::Fill)
+        .clip(true)
         .style(move |_t| container::Style {
             background: Some(Background::Color(pal.subtle_row_bg)),
             border: Border {
@@ -2423,6 +2711,7 @@ fn view_ports_section<'a>(
     node: &'a NodeViewState,
     query: &'a str,
     limit: Option<usize>,
+    layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let q = query.trim().to_ascii_lowercase();
@@ -2455,45 +2744,53 @@ fn view_ports_section<'a>(
     let header = row![
         text("宿主机监听端口与服务归属全景 (ss + cgroup + Docker 融合)")
             .size(15)
-            .color(pal.fg),
+            .color(pal.fg)
+            .wrapping(text::Wrapping::WordOrGlyph),
         tinted_pill(format!("外部可达 {}", pub_cnt), pal.success, pal),
         tinted_pill(format!("本机回环 {}", loop_cnt), pal.data_1, pal),
         tinted_pill(format!("宿主机原生 {}", native_cnt), pal.data_5, pal),
-        space::horizontal(),
     ]
     .spacing(8)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(6);
 
-    let tbl_header = container(
-        row![
-            text("协议")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fixed(52.0)),
-            text("监听地址:端口")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fixed(180.0)),
-            text("暴露范围")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fixed(92.0)),
-            text("归属载体 (容器 / 宿主机)")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fixed(225.0)),
-            text("监听进程 (PID)")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fixed(170.0)),
-            text("识别运行服务")
-                .size(11)
-                .color(pal.fg_muted)
-                .width(Length::Fill),
-        ]
-        .spacing(8),
-    )
-    .padding([5, 10]);
+    let tbl_header: Element<'a, Message> = if layout.compact_ports {
+        space::horizontal().height(Length::Fixed(0.0)).into()
+    } else {
+        container(
+            row![
+                text("协议")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(1)),
+                text("监听地址:端口")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(3)),
+                text("暴露范围")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(2)),
+                text("归属载体 (容器 / 宿主机)")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(4)),
+                text("监听进程 (PID)")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(3)),
+                text("识别运行服务")
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .width(Length::FillPortion(3)),
+            ]
+            .spacing(8),
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .into()
+    };
 
     let mut rows_col = Column::new().spacing(4);
     let max_show = limit.unwrap_or(filtered.len());
@@ -2517,49 +2814,88 @@ fn view_ports_section<'a>(
             None => p.process_name.clone(),
         };
 
-        rows_col = rows_col.push(
-            container(
+        let row_body: Element<'a, Message> = if layout.compact_ports {
+            column![
                 row![
                     text(&p.protocol)
-                        .size(11.5)
+                        .size(11)
                         .color(pal.fg_secondary)
                         .font(MONO_FONT)
-                        .width(Length::Fixed(52.0)),
+                        .wrapping(text::Wrapping::None),
                     text(format!("{}:{}", p.bind_addr, p.host_port.unwrap_or(0)))
                         .size(12)
                         .color(pal.fg)
                         .font(MONO_FONT)
-                        .width(Length::Fixed(180.0)),
-                    container(tinted_pill(p.exposure.badge_text(), exp_col, pal))
-                        .width(Length::Fixed(92.0)),
-                    text(owner_text)
-                        .size(11.5)
-                        .color(owner_col)
-                        .font(MONO_FONT)
-                        .width(Length::Fixed(225.0)),
-                    text(proc_str)
-                        .size(11.5)
-                        .color(pal.fg_secondary)
-                        .font(MONO_FONT)
-                        .width(Length::Fixed(170.0)),
-                    text(&p.service_hint)
-                        .size(11.5)
-                        .color(pal.fg)
-                        .width(Length::Fill),
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    tinted_pill(p.exposure.badge_text(), exp_col, pal),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 10])
-            .style(move |_t| container::Style {
-                background: Some(Background::Color(pal.subtle_row_bg)),
-                border: Border {
-                    color: pal.border,
-                    width: 0.5,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            }),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(4),
+                text(format!("{} · {} · {}", owner_text, proc_str, p.service_hint))
+                    .size(11)
+                    .color(owner_col)
+                    .font(MONO_FONT)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![
+                text(&p.protocol)
+                    .size(11.5)
+                    .color(pal.fg_secondary)
+                    .font(MONO_FONT)
+                    .width(Length::FillPortion(1))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(format!("{}:{}", p.bind_addr, p.host_port.unwrap_or(0)))
+                    .size(12)
+                    .color(pal.fg)
+                    .font(MONO_FONT)
+                    .width(Length::FillPortion(3))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                container(tinted_pill(p.exposure.badge_text(), exp_col, pal))
+                    .width(Length::FillPortion(2)),
+                text(owner_text)
+                    .size(11.5)
+                    .color(owner_col)
+                    .font(MONO_FONT)
+                    .width(Length::FillPortion(4))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(proc_str)
+                    .size(11.5)
+                    .color(pal.fg_secondary)
+                    .font(MONO_FONT)
+                    .width(Length::FillPortion(3))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(&p.service_hint)
+                    .size(11.5)
+                    .color(pal.fg)
+                    .width(Length::FillPortion(3))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        };
+
+        rows_col = rows_col.push(
+            container(row_body)
+                .padding([6, 10])
+                .width(Length::Fill)
+                .clip(true)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(pal.subtle_row_bg)),
+                    border: Border {
+                        color: pal.border,
+                        width: 0.5,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
         );
     }
 
@@ -2590,7 +2926,11 @@ fn view_ports_section<'a>(
     .into()
 }
 
-fn view_log_drawer(drawer: &ActiveLogDrawer, pal: GlassPalette) -> Element<'_, Message> {
+fn view_log_drawer(
+    drawer: &ActiveLogDrawer,
+    layout: LayoutMetrics,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let fq = drawer.filter_query.trim().to_ascii_lowercase();
     let pause_label = if drawer.paused {
         "已暂停 (点击恢复)"
@@ -2598,23 +2938,27 @@ fn view_log_drawer(drawer: &ActiveLogDrawer, pal: GlassPalette) -> Element<'_, M
         "暂停滚动"
     };
 
-    let toolbar = row![
+    let title_part = row![
         text(format!(
             "容器实时日志流 — {} / {}",
             drawer.alias, drawer.container_name
         ))
         .size(13)
-        .color(pal.primary),
+        .color(pal.primary)
+        .wrapping(text::Wrapping::WordOrGlyph),
         tinted_pill(format!("{} 行", drawer.lines.len()), pal.success, pal),
-        space::horizontal(),
-        styled_text_input(
-            "过滤日志关键字...",
-            &drawer.filter_query,
-            Message::LogFilterChanged,
-            false,
-            pal
-        )
-        .width(Length::Fixed(210.0)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let filter_input = styled_text_input(
+        "过滤日志关键字...",
+        &drawer.filter_query,
+        Message::LogFilterChanged,
+        false,
+        pal,
+    );
+    let action_btns = row![
         ghost_border_button(
             pause_label,
             Message::TogglePauseLogs,
@@ -2628,8 +2972,32 @@ fn view_log_drawer(drawer: &ActiveLogDrawer, pal: GlassPalette) -> Element<'_, M
         ghost_border_button("清空", Message::ClearLogsView, pal.fg_secondary, pal),
         ghost_border_button("关闭日志流", Message::CloseContainerLogs, pal.destructive, pal),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(4);
+
+    let toolbar: Element<'_, Message> = if layout.stack_toolbar {
+        column![
+            title_part,
+            row![filter_input.width(Length::Fill), action_btns]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+    } else {
+        row![
+            container(title_part).width(Length::Fill),
+            filter_input.width(Length::Fixed(190.0)),
+            action_btns,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    };
 
     let mut log_col = Column::new().spacing(2).padding([6, 10]);
     if let Some(ref err) = drawer.status_error {
@@ -2677,6 +3045,7 @@ fn view_log_drawer(drawer: &ActiveLogDrawer, pal: GlassPalette) -> Element<'_, M
     )
     .padding([10, 14])
     .width(Length::Fill)
+    .clip(true)
     .style(move |_t| container::Style {
         background: Some(Background::Color(pal.code_bg)),
         border: Border {
@@ -3059,12 +3428,17 @@ pub(crate) fn primary_filled_button<'a>(
     fill_width: bool,
 ) -> Element<'a, Message> {
     let mut btn = button(
-        container(text(label.into()).size(12.5).color(pal.primary_fg))
-            .center_x(if fill_width {
-                Length::Fill
-            } else {
-                Length::Shrink
-            }),
+        container(
+            text(label.into())
+                .size(12.5)
+                .color(pal.primary_fg)
+                .wrapping(text::Wrapping::None),
+        )
+        .center_x(if fill_width {
+            Length::Fill
+        } else {
+            Length::Shrink
+        }),
     )
     .padding([7, 14])
     .on_press(msg)
@@ -3096,7 +3470,12 @@ pub(crate) fn destructive_filled_button<'a>(
     msg: Message,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    button(text(label.into()).size(12.5).color(Color::WHITE))
+    button(
+        text(label.into())
+            .size(12.5)
+            .color(Color::WHITE)
+            .wrapping(text::Wrapping::None),
+    )
         .padding([7, 14])
         .on_press(msg)
         .style(move |_t, status| {
@@ -3125,7 +3504,12 @@ pub(crate) fn ghost_border_button<'a>(
     accent: Color,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    button(text(label.into()).size(11.5).color(accent))
+    button(
+        text(label.into())
+            .size(11.5)
+            .color(accent)
+            .wrapping(text::Wrapping::None),
+    )
         .padding([5, 10])
         .on_press(msg)
         .style(move |_t, status| {
@@ -3158,11 +3542,12 @@ pub(crate) fn segmented_pill_item<'a>(
     msg: Message,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    button(text(label.into()).size(12).color(if active {
-        pal.fg
-    } else {
-        pal.fg_secondary
-    }))
+    button(
+        text(label.into())
+            .size(12)
+            .color(if active { pal.fg } else { pal.fg_secondary })
+            .wrapping(text::Wrapping::None),
+    )
     .padding([5, 13])
     .on_press(msg)
     .style(move |_t, status| {
@@ -3198,7 +3583,12 @@ pub(crate) fn tinted_pill<'a>(
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let fill_a = if pal.is_light { 0.13 } else { 0.16 };
-    container(text(label.into()).size(10.5).color(accent))
+    container(
+        text(label.into())
+            .size(10.5)
+            .color(accent)
+            .wrapping(text::Wrapping::None),
+    )
         .padding([2, 8])
         .style(move |_t| container::Style {
             background: Some(Background::Color(with_alpha(accent, fill_a))),
@@ -3455,7 +3845,7 @@ fn view_frameless_resize_borders<'a>() -> Element<'a, Message> {
 
 #[cfg(target_os = "windows")]
 mod win32_frameless {
-    use iced::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use iced::window::raw_window_handle::RawWindowHandle;
     use iced::{window, Task};
 
     const SUBCLASS_ID: usize = 0x5052_4953; // "PRIS"
@@ -3703,5 +4093,35 @@ mod win32_frameless {
             }
         })
         .discard()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_layout_fits_all_window_widths() {
+        for win_w in [760.0_f32, 900.0, 1080.0, 1280.0, 1440.0, 1920.0] {
+            for agent_open in [false, true] {
+                let m = LayoutMetrics::compute(win_w, agent_open);
+                let gaps = 24.0 + 12.0 + if agent_open { 12.0 } else { 0.0 };
+                let total = m.sidebar_w + m.main_w + m.agent_w + gaps;
+                assert!(
+                    total <= win_w + 0.5,
+                    "overflow at win_w={win_w}, agent_open={agent_open}: total={total}, m={m:?}"
+                );
+                assert!(m.main_w >= 240.0, "main_w too small: {m:?}");
+            }
+        }
+        // Narrow window stacks header, toolbar, hardware grid, and ports cleanly.
+        let narrow = LayoutMetrics::compute(760.0, false);
+        assert!(narrow.compact_header && narrow.stack_toolbar && narrow.hw_cols == 1 && narrow.compact_ports);
+        // 1440px with agent open (~720px main area) uses compact header + stacked toolbar.
+        let split = LayoutMetrics::compute(1440.0, true);
+        assert!(split.compact_header && split.stack_toolbar && split.hw_cols == 2);
+        // 1440px without agent keeps spacious horizontal header & toolbar.
+        let wide = LayoutMetrics::compute(1440.0, false);
+        assert!(!wide.compact_header && !wide.stack_toolbar && wide.hw_cols == 2 && !wide.compact_ports);
     }
 }

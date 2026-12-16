@@ -8,10 +8,11 @@ use crate::ui::{
     destructive_filled_button, ghost_border_button, glass_card_style, labeled_field,
     primary_filled_button, segmented_pill_item, styled_text_input, tinted_pill, Message, MONO_FONT,
 };
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, Column, Row};
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, space, text, text_input, Column, Row,
+};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
-pub const PANEL_WIDTH: f32 = 420.0;
 const UI_OUTPUT_LIMIT: usize = 20_000;
 
 #[derive(Debug, Clone)]
@@ -158,21 +159,83 @@ fn clip(s: &str, max: usize) -> String {
     )
 }
 
-pub fn view_agent_panel<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, Message> {
-    let header = row![
-        text("✦ 运维助手").size(15).color(pal.fg),
-        if st.busy {
-            tinted_pill("思考中…", pal.warning, pal)
-        } else {
-            tinted_pill(&st.settings_draft.model, pal.primary, pal)
-        },
-        space::horizontal(),
-        ghost_border_button(if st.settings_open { "返回对话" } else { "设置" }, Message::AgentToggleSettings, pal.fg_secondary, pal),
+fn shorten_model_name(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "未配置".to_string();
+    }
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+pub fn view_agent_panel<'a>(
+    st: &'a AgentPanelState,
+    panel_width: f32,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let narrow = panel_width < 340.0;
+    let status_pill = if st.busy {
+        tinted_pill("思考中…", pal.warning, pal)
+    } else {
+        tinted_pill(
+            shorten_model_name(&st.settings_draft.model, if narrow { 14 } else { 18 }),
+            pal.primary,
+            pal,
+        )
+    };
+    let controls = row![
+        ghost_border_button(
+            if st.settings_open { "对话" } else { "设置" },
+            Message::AgentToggleSettings,
+            pal.fg_secondary,
+            pal
+        ),
         ghost_border_button("清空", Message::AgentReset, pal.fg_secondary, pal),
         ghost_border_button("✕", Message::ToggleAgentPanel, pal.fg_secondary, pal),
     ]
-    .spacing(6)
+    .spacing(5)
     .align_y(Alignment::Center);
+
+    let header_content: Element<'a, Message> = if narrow {
+        column![
+            row![
+                text("✦ 运维助手")
+                    .size(14)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::None),
+                space::horizontal(),
+                controls,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            status_pill,
+        ]
+        .spacing(5)
+        .into()
+    } else {
+        row![
+            text("✦ 运维助手")
+                .size(15)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::None),
+            status_pill,
+            space::horizontal(),
+            controls,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    // Header supports dragging the window and double-click maximize like the other titlebars.
+    let header = mouse_area(container(header_content).width(Length::Fill))
+        .on_press(Message::StartWindowDrag)
+        .on_double_click(Message::TrafficMaximizeClicked);
 
     let body: Element<'a, Message> = if st.settings_open {
         view_settings(st, pal)
@@ -182,8 +245,9 @@ pub fn view_agent_panel<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Eleme
 
     container(column![header, body].spacing(10).height(Length::Fill))
         .padding(12)
-        .width(Length::Fixed(PANEL_WIDTH))
+        .width(Length::Fixed(panel_width))
         .height(Length::Fill)
+        .clip(true)
         .style(move |_t| glass_card_style(pal))
         .into()
 }
@@ -196,7 +260,12 @@ fn view_chat<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, Mess
         } else {
             "尚未配置模型 API Key。\n点击右上角「设置」选择厂商（DeepSeek / 通义千问 / Kimi / OpenAI / Ollama …），填写 API Key 后即可用自然语言管理服务器。"
         };
-        list = list.push(text(hint).size(12).color(pal.fg_secondary));
+        list = list.push(
+            text(hint)
+                .size(12)
+                .color(pal.fg_secondary)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
     for it in &st.items {
         list = list.push(view_item(it, pal));
@@ -238,6 +307,7 @@ fn view_chat<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, Mess
 fn bubble<'a>(content: Element<'a, Message>, bg: iced::Color, border: iced::Color) -> Element<'a, Message> {
     container(content)
         .padding([8, 11])
+        .clip(true)
         .style(move |_t| container::Style {
             background: Some(Background::Color(bg)),
             border: Border { color: border, width: 1.0, radius: 10.0.into() },
@@ -250,15 +320,32 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
     match it {
         ChatItem::User(t) => row![
             space::horizontal().width(Length::FillPortion(1)),
-            container(bubble(text(t).size(12.5).color(pal.fg).into(), with_alpha(pal.primary, 0.14), with_alpha(pal.primary, 0.35)))
-                .width(Length::FillPortion(5))
-                .align_right(Length::FillPortion(5)),
+            container(bubble(
+                text(t)
+                    .size(12.5)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into(),
+                with_alpha(pal.primary, 0.14),
+                with_alpha(pal.primary, 0.35),
+            ))
+            .width(Length::FillPortion(5))
+            .align_right(Length::FillPortion(5)),
         ]
         .into(),
-        ChatItem::Assistant(t) => bubble(text(t).size(12.5).color(pal.fg).into(), pal.subtle_row_bg, pal.border),
+        ChatItem::Assistant(t) => bubble(
+            text(t)
+                .size(12.5)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+            pal.subtle_row_bg,
+            pal.border,
+        ),
         ChatItem::Notice { text: t, is_error } => text(t)
             .size(11.5)
             .color(if *is_error { pal.destructive } else { pal.fg_muted })
+            .wrapping(text::Wrapping::WordOrGlyph)
             .into(),
         ChatItem::Tool { call_id, title, detail, output, ok, expanded } => {
             let (status, col) = match output {
@@ -269,9 +356,15 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
             let head = button(
                 row![
                     text(if *expanded { "▾" } else { "▸" }).size(11).color(pal.fg_muted),
-                    text(title).size(11.5).color(pal.fg_secondary),
-                    space::horizontal(),
-                    text(status).size(11.5).color(col),
+                    text(title)
+                        .size(11.5)
+                        .color(pal.fg_secondary)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(status)
+                        .size(11.5)
+                        .color(col)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -287,7 +380,13 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
             });
             let mut c = column![head].spacing(4);
             if *expanded {
-                c = c.push(text(format!("$ {}", detail)).size(11).font(MONO_FONT).color(pal.fg_secondary));
+                c = c.push(
+                    text(format!("$ {}", detail))
+                        .size(11)
+                        .font(MONO_FONT)
+                        .color(pal.fg_secondary)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
                 if let Some(o) = output {
                     c = c.push(
                         row![
@@ -298,14 +397,21 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
                         .align_y(Alignment::Center),
                     );
                     c = c.push(
-                        container(text(clip(o, UI_OUTPUT_LIMIT)).size(11).font(MONO_FONT).color(pal.fg))
-                            .padding(8)
-                            .width(Length::Fill)
-                            .style(move |_t| container::Style {
-                                background: Some(Background::Color(pal.code_bg)),
-                                border: Border { color: pal.border, width: 1.0, radius: 6.0.into() },
-                                ..Default::default()
-                            }),
+                        container(
+                            text(clip(o, UI_OUTPUT_LIMIT))
+                                .size(11)
+                                .font(MONO_FONT)
+                                .color(pal.fg)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .padding(8)
+                        .width(Length::Fill)
+                        .clip(true)
+                        .style(move |_t| container::Style {
+                            background: Some(Background::Color(pal.code_bg)),
+                            border: Border { color: pal.border, width: 1.0, radius: 6.0.into() },
+                            ..Default::default()
+                        }),
                     );
                 }
             }
@@ -320,30 +426,59 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
     let accent = if high { pal.destructive } else { pal.warning };
     let mut c = column![
         row![
-            text(if high { "⚠ 高危操作需要确认" } else { "需要你的确认" }).size(12.5).color(accent),
-            space::horizontal(),
+            text(if high { "⚠ 高危操作需要确认" } else { "需要你的确认" })
+                .size(12.5)
+                .color(accent)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
             tinted_pill(req.alias.clone(), pal.primary, pal),
         ]
+        .spacing(6)
         .align_y(Alignment::Center),
-        text(&req.title).size(12).color(pal.fg),
-        container(text(&req.command).size(11.5).font(MONO_FONT).color(pal.fg))
-            .padding(8)
-            .width(Length::Fill)
-            .style(move |_t| container::Style {
-                background: Some(Background::Color(pal.code_bg)),
-                border: Border { color: with_alpha(accent, 0.5), width: 1.0, radius: 6.0.into() },
-                ..Default::default()
-            }),
+        text(&req.title)
+            .size(12)
+            .color(pal.fg)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        container(
+            text(&req.command)
+                .size(11.5)
+                .font(MONO_FONT)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .clip(true)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.code_bg)),
+            border: Border { color: with_alpha(accent, 0.5), width: 1.0, radius: 6.0.into() },
+            ..Default::default()
+        }),
     ]
     .spacing(6);
     if !req.reason.is_empty() {
-        c = c.push(text(format!("理由：{}", req.reason)).size(11.5).color(pal.fg_secondary));
+        c = c.push(
+            text(format!("理由：{}", req.reason))
+                .size(11.5)
+                .color(pal.fg_secondary)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
     if !req.risk_reasons.is_empty() {
-        c = c.push(text(format!("风险：{}", req.risk_reasons.join("；"))).size(11.5).color(pal.destructive));
+        c = c.push(
+            text(format!("风险：{}", req.risk_reasons.join("；")))
+                .size(11.5)
+                .color(pal.destructive)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
     if let Some(extra) = &req.extra {
-        c = c.push(text(extra).size(11).color(pal.fg_muted));
+        c = c.push(
+            text(extra)
+                .size(11)
+                .color(pal.fg_muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
     let footer: Element<'a, Message> = match decided {
         Some(true) => text("已批准执行").size(11.5).color(pal.success).into(),
@@ -357,6 +492,8 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
             };
             row![run_btn, ghost_border_button("拒绝", Message::AgentConfirm(req.request_id, false), pal.fg_secondary, pal)]
                 .spacing(8)
+                .wrap()
+                .vertical_spacing(6)
                 .into()
         }
     };
@@ -364,6 +501,7 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
     container(c)
         .padding(10)
         .width(Length::Fill)
+        .clip(true)
         .style(move |_t| container::Style {
             background: Some(Background::Color(with_alpha(accent, 0.07))),
             border: Border { color: with_alpha(accent, 0.6), width: if high { 1.5 } else { 1.0 }, radius: 10.0.into() },
@@ -373,21 +511,19 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
 }
 
 fn view_settings<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, Message> {
-    let mut presets_a = Row::new().spacing(4);
-    let mut presets_b = Row::new().spacing(4);
-    for (i, p) in PROVIDER_PRESETS.iter().enumerate() {
-        let item = segmented_pill_item(p.label, st.settings_draft.preset == p.id, Message::AgentPresetSelected(p.id), pal);
-        if i < 4 {
-            presets_a = presets_a.push(item);
-        } else {
-            presets_b = presets_b.push(item);
-        }
+    let mut presets = Row::new().spacing(4);
+    for p in PROVIDER_PRESETS {
+        presets = presets.push(segmented_pill_item(
+            p.label,
+            st.settings_draft.preset == p.id,
+            Message::AgentPresetSelected(p.id),
+            pal,
+        ));
     }
     let key_placeholder = if st.key_configured { "已配置（留空表示不修改）" } else { "sk-..." };
     let form = column![
         text("模型厂商").size(11.5).color(pal.fg_secondary),
-        presets_a,
-        presets_b,
+        presets.wrap().vertical_spacing(4),
         labeled_field("Base URL（OpenAI 兼容接口）", styled_text_input("https://api.example.com/v1", &st.settings_draft.base_url, Message::AgentBaseUrlChanged, false, pal), pal),
         labeled_field("模型名（需支持 function calling）", styled_text_input("deepseek-chat", &st.settings_draft.model, Message::AgentModelChanged, false, pal), pal),
         labeled_field("API Key（保存到系统凭据库）", styled_text_input(key_placeholder, &st.key_draft, Message::AgentKeyChanged, true, pal), pal),
@@ -396,10 +532,13 @@ fn view_settings<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, 
             primary_filled_button("保存", Message::AgentSaveSettings, pal, false),
             ghost_border_button("测试连接", Message::AgentTestConnection, pal.primary, pal),
         ]
-        .spacing(8),
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(6),
         text("隐私提示：服务器状态、日志与命令输出会发送给所选模型厂商；发送前会自动将私钥、密码、Token、AccessKey 等敏感值替换为 ***。服务器登录密码永远不会发送给模型。所有工具调用记录在本地 agent_audit.jsonl。")
             .size(11)
-            .color(pal.fg_muted),
+            .color(pal.fg_muted)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(10);
 
@@ -407,7 +546,12 @@ fn view_settings<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, 
     let mut notices = Column::new().spacing(4);
     for it in st.items.iter().rev().take(3) {
         if let ChatItem::Notice { text: t, is_error } = it {
-            notices = notices.push(text(t).size(11.5).color(if *is_error { pal.destructive } else { pal.success }));
+            notices = notices.push(
+                text(t)
+                    .size(11.5)
+                    .color(if *is_error { pal.destructive } else { pal.success })
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
         }
     }
 
@@ -457,6 +601,15 @@ mod tests {
         let mut st = AgentPanelState { settings_open: true, ..Default::default() };
         st.apply(AgentEvent::ConfirmRequest(req(9, RiskLevel::Normal)));
         assert!(st.open && !st.settings_open);
+    }
+
+    #[test]
+    fn shorten_model_name_caps_long_ids() {
+        assert_eq!(shorten_model_name("", 18), "未配置");
+        assert_eq!(shorten_model_name("deepseek-chat", 18), "deepseek-chat");
+        let s = shorten_model_name("kimi-k2-turbo-preview", 14);
+        assert_eq!(s.chars().count(), 14);
+        assert!(s.ends_with('…'));
     }
 
     #[test]
