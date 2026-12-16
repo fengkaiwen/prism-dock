@@ -370,7 +370,7 @@ async fn run_node_supervisor(
     sessions: SharedSessions,
     mut wake_rx: watch::Receiver<u64>,
 ) {
-    let mut backoff_secs = 4_u64;
+    let mut backoff_secs = 2_u64;
 
     loop {
         if cfg.identities_only && !cfg.identity_files.is_empty() {
@@ -402,7 +402,7 @@ async fn run_node_supervisor(
 
         match connect_and_authenticate(&cfg).await {
             Ok((session, rtt_ms)) => {
-                backoff_secs = 4;
+                backoff_secs = 2;
                 let connected_at = Local::now().format("%H:%M:%S").to_string();
                 update_node_status(
                     &cfg.alias,
@@ -459,7 +459,7 @@ async fn run_node_supervisor(
                 if res.is_err() {
                     return;
                 }
-                backoff_secs = 4;
+                backoff_secs = 2;
             }
         }
     }
@@ -494,9 +494,10 @@ pub(crate) async fn connect_and_authenticate(
     cfg: &ServerConfig,
 ) -> Result<(russh::client::Handle<SshClientHandler>, u32), ConnectionState> {
     let mut ssh_cfg = russh::client::Config::default();
-    ssh_cfg.inactivity_timeout = Some(Duration::from_secs(25));
-    ssh_cfg.keepalive_interval = Some(Duration::from_secs(8));
-    ssh_cfg.keepalive_max = 3;
+    ssh_cfg.nodelay = true;
+    ssh_cfg.inactivity_timeout = Some(Duration::from_secs(50));
+    ssh_cfg.keepalive_interval = Some(Duration::from_secs(10));
+    ssh_cfg.keepalive_max = 4;
     let ssh_cfg = Arc::new(ssh_cfg);
 
     let t0 = Instant::now();
@@ -506,7 +507,7 @@ pub(crate) async fn connect_and_authenticate(
         SshClientHandler,
     );
 
-    let mut session = match tokio::time::timeout(Duration::from_secs(8), connect_fut).await {
+    let mut session = match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return Err(ConnectionState::Offline {
@@ -516,7 +517,7 @@ pub(crate) async fn connect_and_authenticate(
         Err(_) => {
             return Err(ConnectionState::Timeout {
                 detail: format!(
-                    "连接 {}:{} 超时 (8s TCP/SSH Banner 握手未完成)",
+                    "连接 {}:{} 超时 (15s TCP/SSH Banner 握手未完成)",
                     cfg.hostname, cfg.port
                 ),
             });
@@ -861,7 +862,7 @@ async fn run_connected_node_session(
 
     let exit_res = loop {
         tokio::select! {
-            read_res = tokio::time::timeout(Duration::from_secs(14), host_reader.read_line(&mut line_buf)) => {
+            read_res = tokio::time::timeout(Duration::from_secs(35), host_reader.read_line(&mut line_buf)) => {
                 match read_res {
                     Ok(Ok(0)) => break Err("远端 SSH 采集流已关闭".to_string()),
                     Ok(Ok(_)) => {
@@ -900,7 +901,7 @@ async fn run_connected_node_session(
                         line_buf.clear();
                     }
                     Ok(Err(e)) => break Err(format!("读取 SSH 流出错: {}", e)),
-                    Err(_) => break Err("远端采集流心跳超时 (14s)".to_string()),
+                    Err(_) => break Err("远端采集流心跳超时 (35s)".to_string()),
                 }
             }
             _ = wake_rx.changed() => {

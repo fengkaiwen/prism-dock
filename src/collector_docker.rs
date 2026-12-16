@@ -29,7 +29,7 @@ pub struct DockerCollectorState {
 pub async fn connect_docker_over_unix(socket_path: &str) -> Result<Docker, String> {
     let raw = Docker::connect_with_unix(socket_path, 20, API_DEFAULT_VERSION)
         .map_err(|e| format!("初始化 Docker 客户端失败: {}", e))?;
-    let negotiated = tokio::time::timeout(std::time::Duration::from_secs(6), raw.negotiate_version())
+    let negotiated = tokio::time::timeout(std::time::Duration::from_secs(12), raw.negotiate_version())
         .await
         .map_err(|_| "连接远端 docker.sock 超时".to_string())?
         .map_err(|e| format!("协商远端 Docker API 版本失败: {}", e))?;
@@ -40,7 +40,7 @@ pub async fn connect_docker_over_unix(socket_path: &str) -> Result<Docker, Strin
 pub async fn connect_docker_over_http(http_url: &str) -> Result<Docker, String> {
     let raw = Docker::connect_with_http(http_url, 20, API_DEFAULT_VERSION)
         .map_err(|e| format!("初始化 Docker 客户端失败: {}", e))?;
-    let negotiated = tokio::time::timeout(std::time::Duration::from_secs(6), raw.negotiate_version())
+    let negotiated = tokio::time::timeout(std::time::Duration::from_secs(12), raw.negotiate_version())
         .await
         .map_err(|_| "连接远端 docker.sock 隧道超时".to_string())?
         .map_err(|e| format!("协商远端 Docker API 版本失败: {}", e))?;
@@ -59,7 +59,7 @@ pub async fn poll_docker_snapshot(
 
     let list_opts = ListContainersOptionsBuilder::new().all(true).build();
     let summaries = match tokio::time::timeout(
-        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(12),
         docker.list_containers(Some(list_opts)),
     )
     .await

@@ -391,7 +391,7 @@ fn view_settings<'a>(st: &'a AgentPanelState, pal: GlassPalette) -> Element<'a, 
         labeled_field("Base URL（OpenAI 兼容接口）", styled_text_input("https://api.example.com/v1", &st.settings_draft.base_url, Message::AgentBaseUrlChanged, false, pal), pal),
         labeled_field("模型名（需支持 function calling）", styled_text_input("deepseek-chat", &st.settings_draft.model, Message::AgentModelChanged, false, pal), pal),
         labeled_field("API Key（保存到系统凭据库）", styled_text_input(key_placeholder, &st.key_draft, Message::AgentKeyChanged, true, pal), pal),
-        labeled_field("HTTP 代理（可空，默认跟随系统代理）", styled_text_input("http://127.0.0.1:7897", &st.settings_draft.proxy, Message::AgentProxyChanged, false, pal), pal),
+        labeled_field("HTTP 代理（留空=国内/本地直连，海外跟系统；填 direct 强制直连）", styled_text_input("留空自动 / direct / http://127.0.0.1:7897", &st.settings_draft.proxy, Message::AgentProxyChanged, false, pal), pal),
         row![
             primary_filled_button("保存", Message::AgentSaveSettings, pal, false),
             ghost_border_button("测试连接", Message::AgentTestConnection, pal.primary, pal),

@@ -17,6 +17,8 @@ kern=$(uname -r 2>/dev/null || echo unknown)
 arch=$(uname -m 2>/dev/null || echo unknown)
 cpu_mod=$(grep -m1 -E 'model name|Model|Hardware' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//')
 cores=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+to=
+command -v timeout >/dev/null 2>&1 && to="timeout 3"
 gpu_mode=none
 if command -v nvidia-smi >/dev/null 2>&1; then
   gpu_mode=nvidia
@@ -42,10 +44,10 @@ while :; do
   cat /proc/diskstats 2>/dev/null
   if [ $((tick % 10)) -eq 0 ]; then
     printf '===DF===\n'
-    timeout 3 df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || df -PT -B1 2>/dev/null
+    $to df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || $to df -PT -B1 2>/dev/null
   fi
   printf '===SS===\n'
-  ss_out=$(ss -H -tulnp 2>/dev/null)
+  ss_out=$($to ss -H -tulnp 2>/dev/null)
   printf '%s\n' "$ss_out"
   printf '===CGROUP===\n'
   pids=$(printf '%s\n' "$ss_out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
