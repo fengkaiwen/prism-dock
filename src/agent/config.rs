@@ -90,11 +90,18 @@ impl AgentSettings {
 }
 
 /// Keyring first, plaintext fallback.
+/// Keyring access runs on a dedicated std thread so its blocking Linux D-Bus connect
+/// never attempts a nested tokio `block_on` when called from an async runtime thread.
 pub fn load_api_key(settings: &AgentSettings) -> Option<String> {
-    let from_keyring = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .and_then(|e| e.get_password())
-        .ok()
-        .filter(|k| !k.is_empty());
+    let from_keyring = std::thread::spawn(|| {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+            .and_then(|e| e.get_password())
+            .ok()
+            .filter(|k| !k.is_empty())
+    })
+    .join()
+    .ok()
+    .flatten();
     from_keyring.or_else(|| settings.plaintext_api_key.clone().filter(|k| !k.is_empty()))
 }
 
@@ -102,21 +109,35 @@ pub fn load_api_key(settings: &AgentSettings) -> Option<String> {
 /// An empty key clears both locations.
 pub fn store_api_key(settings: &mut AgentSettings, key: &str) -> Result<bool, String> {
     let key = key.trim();
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER);
     if key.is_empty() {
-        if let Ok(e) = entry {
-            let _ = e.delete_credential();
-        }
+        let _ = std::thread::spawn(|| {
+            if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+                let _ = e.delete_credential();
+            }
+        })
+        .join();
         settings.plaintext_api_key = None;
         return Ok(true);
     }
-    match entry.and_then(|e| e.set_password(key)) {
-        Ok(()) => {
+    let key_owned = key.to_string();
+    let result = std::thread::spawn(move || {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+            .and_then(|e| e.set_password(&key_owned))
+            .map_err(|e| e.to_string())
+    })
+    .join();
+    match result {
+        Ok(Ok(())) => {
             settings.plaintext_api_key = None;
             Ok(true)
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!("系统凭据库不可用，API Key 改为明文保存: {}", err);
+            settings.plaintext_api_key = Some(key.to_string());
+            Ok(false)
+        }
+        Err(_) => {
+            tracing::warn!("系统凭据库线程异常退出，API Key 改为明文保存");
             settings.plaintext_api_key = Some(key.to_string());
             Ok(false)
         }

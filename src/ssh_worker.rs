@@ -80,6 +80,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             HashMap::new();
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
 
+        let ssh_config_path = user_home_dir().join(".ssh").join("config");
+        let mut ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
+
         sync_nodes_incremental(
             &mut node_tasks,
             &event_tx,
@@ -108,12 +111,39 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             }
         });
 
-        while let Some(cmd) = cmd_rx.recv().await {
+        let mut ssh_config_poll = tokio::time::interval(Duration::from_secs(2));
+        ssh_config_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let cmd = tokio::select! {
+                cmd_opt = cmd_rx.recv() => match cmd_opt {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                _ = ssh_config_poll.tick() => {
+                    let current = std::fs::read(&ssh_config_path).ok();
+                    if current != ssh_config_snapshot {
+                        ssh_config_snapshot = current;
+                        tracing::info!("检测到 ~/.ssh/config 变化，自动同步节点列表");
+                        sync_nodes_incremental(
+                            &mut node_tasks,
+                            &event_tx,
+                            &docker_clients,
+                            &tray_stats,
+                            &tray_handle,
+                            &sessions,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+            };
             match cmd {
                 BackendCommand::Agent(c) => {
                     let _ = agent_tx.send(c);
                 }
                 BackendCommand::ReloadSshConfig => {
+                    ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
                     sync_nodes_incremental(
                         &mut node_tasks,
                         &event_tx,
