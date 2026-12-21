@@ -126,6 +126,19 @@ async fn run_headless_verification() {
             n.cfg.port,
             n.conn.short_label()
         );
+        if n.cfg.shows_route() {
+            let current = match &n.conn {
+                ConnectionState::Online {
+                    route: Some(r), ..
+                } => r.clone(),
+                _ => "-".to_string(),
+            };
+            println!(
+                "  线路: 当前 {} | 候选 {}",
+                current,
+                n.cfg.routes_summary()
+            );
+        }
         if let Some(err) = n.conn.detail_message() {
             println!("  诊断详情: {}", err);
         }

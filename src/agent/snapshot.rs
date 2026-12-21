@@ -236,8 +236,9 @@ mod tests {
                     identity_files: vec![PathBuf::from("k")],
                     identities_only: false,
                     comment_note: None,
+                    routes: Vec::new(),
                 }),
-                connection: Some(ConnectionState::Online { rtt_ms: 12, connected_at: "10:00:00".into() }),
+                connection: Some(ConnectionState::Online { rtt_ms: 12, connected_at: "10:00:00".into(), route: None }),
                 latest: Some(HostMetricsSample { cpu_total_pct: 42.0, mem_total_bytes: 100, mem_used_bytes: 50, ..Default::default() }),
                 ..Default::default()
             },

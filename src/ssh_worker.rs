@@ -5,7 +5,9 @@ use crate::collector_docker::{
 };
 use crate::collector_host::{HostStreamStatefulParser, FRAME_END_MARKER, REMOTE_STREAM_SCRIPT};
 use crate::correlator::correlate_topology;
-use crate::model::{BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, ServerConfig};
+use crate::model::{
+    BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, ServerConfig, SshHop, SshRoute,
+};
 use crate::ssh_config::{discover_servers_from_default, user_home_dir};
 use crate::ssh_manage::{execute_server_deletion, provision_new_server_pipeline};
 use crate::tray::{PlatformTrayHandle, TrayNodeSummary};
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, watch, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 
 pub(crate) struct SshClientHandler;
 
@@ -38,6 +40,53 @@ impl russh::client::Handler for SshClientHandler {
 
 type SharedDockerClients = Arc<RwLock<HashMap<String, Docker>>>;
 type SharedTrayStats = Arc<RwLock<HashMap<String, TrayNodeSummary>>>;
+
+/// TCP + SSH banner timeout for the last (or only) candidate route of a node, and per tunneled hop.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Fast-fail timeout for non-final routes of a multi-route node (e.g. LAN direct before jump host).
+const FAST_ROUTE_TIMEOUT: Duration = Duration::from_secs(3);
+/// While connected via a fallback route, how often to retry the preferred routes.
+const PREFERRED_ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Per-node supervisor task handle kept by the backend loop.
+struct NodeTask {
+    abort: tokio::task::AbortHandle,
+    wake: watch::Sender<u64>,
+    cfg: ServerConfig,
+}
+
+/// Aborts a spawned task when dropped (also when the owning future is cancelled).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// An authenticated SSH session to a node's target plus the jump-host sessions it is tunneled
+/// through. The jump sessions must outlive the target session, so they travel together.
+pub(crate) struct SshLink {
+    pub handle: russh::client::Handle<SshClientHandler>,
+    pub rtt_ms: u32,
+    /// Index into `ServerConfig::route_list()` of the route this link uses.
+    pub route_idx: usize,
+    pub jumps: Vec<russh::client::Handle<SshClientHandler>>,
+}
+
+impl std::ops::Deref for SshLink {
+    type Target = russh::client::Handle<SshClientHandler>;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+enum SessionExit {
+    /// Session ended (error, heartbeat timeout, manual reconnect).
+    Lost(String),
+    /// A higher-priority route became reachable; switch to this already-authenticated link.
+    Switch(SshLink),
+}
 
 /// Entry stream for `iced::Subscription::run(start_backend_stream)`.
 pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
@@ -76,8 +125,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
         let docker_clients: SharedDockerClients = Arc::new(RwLock::new(HashMap::new()));
         let tray_stats: SharedTrayStats = Arc::new(RwLock::new(HashMap::new()));
 
-        let mut node_tasks: HashMap<String, (tokio::task::AbortHandle, watch::Sender<u64>)> =
-            HashMap::new();
+        let mut node_tasks: HashMap<String, NodeTask> = HashMap::new();
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
 
         let ssh_config_path = user_home_dir().join(".ssh").join("config");
@@ -155,9 +203,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     .await;
                 }
                 BackendCommand::ReconnectNode { alias } => {
-                    if let Some((_, trigger)) = node_tasks.get(&alias) {
-                        let next = *trigger.borrow() + 1;
-                        let _ = trigger.send(next);
+                    if let Some(task) = node_tasks.get(&alias) {
+                        let next = *task.wake.borrow() + 1;
+                        let _ = task.wake.send(next);
                     }
                 }
                 BackendCommand::StartContainerLogs {
@@ -238,8 +286,8 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     });
                 }
                 BackendCommand::DeleteServer { alias } => {
-                    if let Some((ab, _)) = node_tasks.remove(&alias) {
-                        ab.abort();
+                    if let Some(task) = node_tasks.remove(&alias) {
+                        task.abort.abort();
                     }
                     docker_clients.write().await.remove(&alias);
                     tray_stats.write().await.remove(&alias);
@@ -268,8 +316,8 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     if let Some(prev) = active_log_abort.take() {
                         prev.abort();
                     }
-                    for (_, (ab, _)) in node_tasks.drain() {
-                        ab.abort();
+                    for (_, task) in node_tasks.drain() {
+                        task.abort.abort();
                     }
                     tray_handle.shutdown().await;
                     cleanup_runtime_sock_dir();
@@ -327,7 +375,7 @@ async fn forward_and_snapshot(
 }
 
 async fn sync_nodes_incremental(
-    node_tasks: &mut HashMap<String, (tokio::task::AbortHandle, watch::Sender<u64>)>,
+    node_tasks: &mut HashMap<String, NodeTask>,
     event_tx: &futures_mpsc::Sender<BackendEvent>,
     docker_clients: &SharedDockerClients,
     tray_stats: &SharedTrayStats,
@@ -337,14 +385,23 @@ async fn sync_nodes_incremental(
     let servers = discover_servers_from_default();
     let active_aliases: HashSet<String> = servers.iter().map(|s| s.alias.clone()).collect();
 
+    // Drop nodes that disappeared, and restart nodes whose resolved config/routes changed.
     let stale: Vec<String> = node_tasks
-        .keys()
-        .filter(|k| !active_aliases.contains(*k))
-        .cloned()
+        .iter()
+        .filter(|(k, task)| {
+            !active_aliases.contains(*k)
+                || servers
+                    .iter()
+                    .any(|s| &s.alias == *k && s != &task.cfg)
+        })
+        .map(|(k, _)| k.clone())
         .collect();
     for alias in stale {
-        if let Some((ab, _)) = node_tasks.remove(&alias) {
-            ab.abort();
+        if active_aliases.contains(&alias) {
+            tracing::info!("节点 `{}` 配置或线路已变化，重建连接", alias);
+        }
+        if let Some(task) = node_tasks.remove(&alias) {
+            task.abort.abort();
         }
         docker_clients.write().await.remove(&alias);
         tray_stats.write().await.remove(&alias);
@@ -377,10 +434,18 @@ async fn sync_nodes_incremental(
         let dc_clone = docker_clients.clone();
         let ts_clone = tray_stats.clone();
         let sess_clone = sessions.clone();
+        let task_cfg = server.clone();
         let join = tokio::spawn(run_node_supervisor(
             server, tx_clone, dc_clone, ts_clone, sess_clone, wake_rx,
         ));
-        node_tasks.insert(alias, (join.abort_handle(), wake_tx));
+        node_tasks.insert(
+            alias,
+            NodeTask {
+                abort: join.abort_handle(),
+                wake: wake_tx,
+                cfg: task_cfg,
+            },
+        );
     }
 
     let snapshot: Vec<TrayNodeSummary> = {
@@ -401,51 +466,55 @@ async fn run_node_supervisor(
     mut wake_rx: watch::Receiver<u64>,
 ) {
     let mut backoff_secs = 2_u64;
+    // Already-authenticated link handed over by the preferred-route probe (no reconnect gap).
+    let mut pending_link: Option<SshLink> = None;
 
     loop {
-        if cfg.identities_only && !cfg.identity_files.is_empty() {
-            let any_exists = cfg.identity_files.iter().any(|p| p.exists());
-            if !any_exists {
-                let missing = cfg
-                    .identity_files
-                    .first()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                let st = ConnectionState::MissingKey {
-                    missing_path: format!("私钥不存在: {}", missing),
-                };
-                update_node_status(&cfg.alias, st, &mut event_tx, &tray_stats).await;
-                if wake_rx.changed().await.is_err() {
-                    return;
-                }
-                continue;
+        let link_res = match pending_link.take() {
+            Some(link) => Ok(link),
+            None => {
+                update_node_status(
+                    &cfg.alias,
+                    ConnectionState::Connecting,
+                    &mut event_tx,
+                    &tray_stats,
+                )
+                .await;
+                connect_and_authenticate(&cfg).await
             }
-        }
+        };
 
-        update_node_status(
-            &cfg.alias,
-            ConnectionState::Connecting,
-            &mut event_tx,
-            &tray_stats,
-        )
-        .await;
-
-        match connect_and_authenticate(&cfg).await {
-            Ok((session, rtt_ms)) => {
+        match link_res {
+            Ok(link) => {
                 backoff_secs = 2;
+                let SshLink {
+                    handle,
+                    rtt_ms,
+                    route_idx,
+                    jumps,
+                } = link;
+                let routes = cfg.route_list();
+                let route = cfg
+                    .shows_route()
+                    .then(|| routes.get(route_idx).map(|r| r.label()))
+                    .flatten();
+                if let Some(ref r) = route {
+                    tracing::info!("节点 `{}` 已连接，线路: {}", cfg.alias, r);
+                }
                 let connected_at = Local::now().format("%H:%M:%S").to_string();
                 update_node_status(
                     &cfg.alias,
                     ConnectionState::Online {
                         rtt_ms,
                         connected_at,
+                        route,
                     },
                     &mut event_tx,
                     &tray_stats,
                 )
                 .await;
 
-                let session = Arc::new(session);
+                let session = Arc::new(handle);
                 sessions.write().await.insert(
                     cfg.alias.clone(),
                     SessionEntry {
@@ -453,9 +522,10 @@ async fn run_node_supervisor(
                         user: cfg.user.clone(),
                     },
                 );
-                let session_res = run_connected_node_session(
+                let exit = run_connected_node_session(
                     &cfg,
                     session,
+                    route_idx,
                     &mut event_tx,
                     &docker_clients,
                     &tray_stats,
@@ -463,18 +533,41 @@ async fn run_node_supervisor(
                 )
                 .await;
                 sessions.write().await.remove(&cfg.alias);
-
                 docker_clients.write().await.remove(&cfg.alias);
+                // Target session is gone; now the jump sessions can be released.
+                drop(jumps);
 
-                if let Err(reason) = session_res {
-                    update_node_status(
-                        &cfg.alias,
-                        ConnectionState::Offline { detail: reason },
-                        &mut event_tx,
-                        &tray_stats,
-                    )
-                    .await;
+                match exit {
+                    SessionExit::Switch(better) => {
+                        tracing::info!(
+                            "节点 `{}` 首选线路已恢复，切换到: {}",
+                            cfg.alias,
+                            routes
+                                .get(better.route_idx)
+                                .map(|r| r.label())
+                                .unwrap_or_default()
+                        );
+                        pending_link = Some(better);
+                        continue;
+                    }
+                    SessionExit::Lost(reason) => {
+                        update_node_status(
+                            &cfg.alias,
+                            ConnectionState::Offline { detail: reason },
+                            &mut event_tx,
+                            &tray_stats,
+                        )
+                        .await;
+                    }
                 }
+            }
+            Err(conn_state @ ConnectionState::MissingKey { .. }) => {
+                // Retrying cannot help until the user fixes the key (or clicks reconnect).
+                update_node_status(&cfg.alias, conn_state, &mut event_tx, &tray_stats).await;
+                if wake_rx.changed().await.is_err() {
+                    return;
+                }
+                continue;
             }
             Err(conn_state) => {
                 update_node_status(&cfg.alias, conn_state, &mut event_tx, &tray_stats).await;
@@ -520,41 +613,250 @@ async fn update_node_status(
         .await;
 }
 
-pub(crate) async fn connect_and_authenticate(
-    cfg: &ServerConfig,
-) -> Result<(russh::client::Handle<SshClientHandler>, u32), ConnectionState> {
+fn ssh_client_config() -> Arc<russh::client::Config> {
     let mut ssh_cfg = russh::client::Config::default();
     ssh_cfg.nodelay = true;
     ssh_cfg.inactivity_timeout = Some(Duration::from_secs(50));
     ssh_cfg.keepalive_interval = Some(Duration::from_secs(10));
     ssh_cfg.keepalive_max = 4;
-    let ssh_cfg = Arc::new(ssh_cfg);
+    Arc::new(ssh_cfg)
+}
 
-    let t0 = Instant::now();
+/// Connects to a node trying its routes in priority order (direct first, then `ProxyJump` /
+/// `HostKeyAlias` fallbacks) and returns the first link that authenticates.
+pub(crate) async fn connect_and_authenticate(cfg: &ServerConfig) -> Result<SshLink, ConnectionState> {
+    let routes = cfg.route_list();
+    connect_routes(&cfg.alias, &routes, routes.len()).await
+}
+
+/// Tries `routes[..limit]` in order. Every route except the node's last candidate uses the 3s
+/// fast-fail timeout so an unreachable LAN address does not delay the jump-host fallback.
+async fn connect_routes(
+    alias: &str,
+    routes: &[SshRoute],
+    limit: usize,
+) -> Result<SshLink, ConnectionState> {
+    let multi = routes.len() > 1;
+    let mut failures: Vec<(String, ConnectionState)> = Vec::new();
+
+    for (idx, route) in routes.iter().enumerate().take(limit) {
+        let is_last_candidate = idx + 1 == routes.len();
+        let first_hop_timeout = if multi && !is_last_candidate {
+            FAST_ROUTE_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        match connect_route(route, first_hop_timeout).await {
+            Ok((handle, rtt_ms, jumps)) => {
+                return Ok(SshLink {
+                    handle,
+                    rtt_ms,
+                    route_idx: idx,
+                    jumps,
+                });
+            }
+            Err(state) => {
+                tracing::debug!(
+                    "节点 `{}` 线路 [{}] 不可用: {}",
+                    alias,
+                    route.label(),
+                    state.detail_message().unwrap_or_default()
+                );
+                failures.push((route.label(), state));
+            }
+        }
+    }
+
+    if failures.len() <= 1 {
+        return Err(failures
+            .pop()
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| ConnectionState::Offline {
+                detail: "没有可用的连接线路".to_string(),
+            }));
+    }
+
+    // Multi-route: keep every route's reason so the diagnostic panel explains each attempt.
+    let combined = failures
+        .iter()
+        .map(|(label, s)| {
+            format!(
+                "[{}] {}",
+                label,
+                s.detail_message()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| s.short_label())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let all_missing_key = failures
+        .iter()
+        .all(|(_, s)| matches!(s, ConnectionState::MissingKey { .. }));
+    let last = failures.pop().map(|(_, s)| s).expect("non-empty");
+    Err(if all_missing_key {
+        ConnectionState::MissingKey {
+            missing_path: combined,
+        }
+    } else {
+        replace_detail(last, combined)
+    })
+}
+
+fn replace_detail(state: ConnectionState, detail: String) -> ConnectionState {
+    match state {
+        ConnectionState::MissingKey { .. } => ConnectionState::MissingKey {
+            missing_path: detail,
+        },
+        ConnectionState::AuthFailed { .. } => ConnectionState::AuthFailed { detail },
+        ConnectionState::Timeout { .. } => ConnectionState::Timeout { detail },
+        ConnectionState::Offline { .. } => ConnectionState::Offline { detail },
+        other => other,
+    }
+}
+
+fn prefix_detail(state: ConnectionState, prefix: &str) -> ConnectionState {
+    if prefix.is_empty() {
+        return state;
+    }
+    match state.detail_message() {
+        Some(d) => {
+            let detail = format!("{}{}", prefix, d);
+            replace_detail(state, detail)
+        }
+        None => state,
+    }
+}
+
+/// Establishes one route hop by hop: TCP to the first hop, then a `direct-tcpip` channel through
+/// each authenticated hop to the next (same as `ssh -J`). Returns the target session, the measured
+/// RTT to the target's SSH banner, and the jump sessions that must stay alive.
+async fn connect_route(
+    route: &SshRoute,
+    first_hop_timeout: Duration,
+) -> Result<
+    (
+        russh::client::Handle<SshClientHandler>,
+        u32,
+        Vec<russh::client::Handle<SshClientHandler>>,
+    ),
+    ConnectionState,
+> {
+    let hops: Vec<&SshHop> = route
+        .jumps
+        .iter()
+        .chain(std::iter::once(&route.target))
+        .collect();
+    let mut jumps: Vec<russh::client::Handle<SshClientHandler>> = Vec::new();
+
+    for (i, hop) in hops.iter().enumerate() {
+        let is_target = i + 1 == hops.len();
+        let prefix = if is_target {
+            String::new()
+        } else {
+            format!("跳板 {}: ", hop.alias)
+        };
+
+        if let Some(missing) = missing_identity_file(hop) {
+            return Err(prefix_detail(
+                ConnectionState::MissingKey {
+                    missing_path: format!("私钥不存在: {}", missing),
+                },
+                &prefix,
+            ));
+        }
+
+        let t0 = Instant::now();
+        let opened = match jumps.last() {
+            None => open_tcp_session(hop, first_hop_timeout).await,
+            Some(via) => open_tunneled_session(via, hop).await,
+        };
+        let mut session = opened.map_err(|s| prefix_detail(s, &prefix))?;
+        let rtt_ms = t0.elapsed().as_millis().min(9999) as u32;
+
+        authenticate_hop(&mut session, hop)
+            .await
+            .map_err(|s| prefix_detail(s, &prefix))?;
+
+        if is_target {
+            return Ok((session, rtt_ms, jumps));
+        }
+        jumps.push(session);
+    }
+    unreachable!("route always contains a target hop")
+}
+
+/// With `IdentitiesOnly yes` and only missing key files, authentication can never succeed.
+fn missing_identity_file(hop: &SshHop) -> Option<String> {
+    if hop.identities_only
+        && !hop.identity_files.is_empty()
+        && !hop.identity_files.iter().any(|p| p.exists())
+    {
+        return hop.identity_files.first().map(|p| p.display().to_string());
+    }
+    None
+}
+
+async fn open_tcp_session(
+    hop: &SshHop,
+    timeout: Duration,
+) -> Result<russh::client::Handle<SshClientHandler>, ConnectionState> {
     let connect_fut = russh::client::connect(
-        ssh_cfg,
-        (cfg.hostname.as_str(), cfg.port),
+        ssh_client_config(),
+        (hop.hostname.as_str(), hop.port),
         SshClientHandler,
     );
+    match tokio::time::timeout(timeout, connect_fut).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(ConnectionState::Offline {
+            detail: format!("连接被拒绝或网络不可达: {}", e),
+        }),
+        Err(_) => Err(ConnectionState::Timeout {
+            detail: format!(
+                "连接 {}:{} 超时 ({}s TCP/SSH Banner 握手未完成)",
+                hop.hostname,
+                hop.port,
+                timeout.as_secs()
+            ),
+        }),
+    }
+}
 
-    let mut session = match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(ConnectionState::Offline {
-                detail: format!("连接被拒绝或网络不可达: {}", e),
-            });
-        }
-        Err(_) => {
-            return Err(ConnectionState::Timeout {
-                detail: format!(
-                    "连接 {}:{} 超时 (15s TCP/SSH Banner 握手未完成)",
-                    cfg.hostname, cfg.port
-                ),
-            });
-        }
+/// Opens `direct-tcpip` through an authenticated jump session and runs the SSH handshake over it.
+async fn open_tunneled_session(
+    via: &russh::client::Handle<SshClientHandler>,
+    hop: &SshHop,
+) -> Result<russh::client::Handle<SshClientHandler>, ConnectionState> {
+    let fut = async {
+        let channel = via
+            .channel_open_direct_tcpip(hop.hostname.clone(), u32::from(hop.port), "127.0.0.1", 0)
+            .await
+            .map_err(|e| ConnectionState::Offline {
+                detail: format!("跳板无法转发到 {}:{}: {}", hop.hostname, hop.port, e),
+            })?;
+        russh::client::connect_stream(ssh_client_config(), channel.into_stream(), SshClientHandler)
+            .await
+            .map_err(|e| ConnectionState::Offline {
+                detail: format!("经跳板与 {}:{} 握手失败: {}", hop.hostname, hop.port, e),
+            })
     };
-    let rtt_ms = t0.elapsed().as_millis().min(9999) as u32;
+    match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(ConnectionState::Timeout {
+            detail: format!(
+                "经跳板连接 {}:{} 超时 ({}s SSH Banner 握手未完成)",
+                hop.hostname,
+                hop.port,
+                CONNECT_TIMEOUT.as_secs()
+            ),
+        }),
+    }
+}
 
+async fn authenticate_hop(
+    session: &mut russh::client::Handle<SshClientHandler>,
+    hop: &SshHop,
+) -> Result<(), ConnectionState> {
     let rsa_hash = session
         .best_supported_rsa_hash()
         .await
@@ -562,8 +864,8 @@ pub(crate) async fn connect_and_authenticate(
         .flatten()
         .flatten();
 
-    let mut candidate_files = cfg.identity_files.clone();
-    if candidate_files.is_empty() && !cfg.identities_only {
+    let mut candidate_files = hop.identity_files.clone();
+    if candidate_files.is_empty() && !hop.identities_only {
         let ssh_dir = user_home_dir().join(".ssh");
         for def in ["id_ed25519", "id_rsa", "id_ecdsa"] {
             let p = ssh_dir.join(def);
@@ -586,18 +888,18 @@ pub(crate) async fn connect_and_authenticate(
             };
             let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(secret_key), hash_for_key);
             if let Ok(res) = session
-                .authenticate_publickey(&cfg.user, key_with_alg)
+                .authenticate_publickey(&hop.user, key_with_alg)
                 .await
             {
                 if res.success() {
-                    return Ok((session, rtt_ms));
+                    return Ok(());
                 }
             }
         }
     }
 
     // 2. OS SSH Agent (Unix `$SSH_AUTH_SOCK` or Windows OpenSSH Named Pipe `\\.\pipe\openssh-ssh-agent`)
-    let allowed_pubkeys: Vec<_> = if cfg.identities_only && !candidate_files.is_empty() {
+    let allowed_pubkeys: Vec<_> = if hop.identities_only && !candidate_files.is_empty() {
         candidate_files
             .iter()
             .filter_map(|p| {
@@ -609,12 +911,12 @@ pub(crate) async fn connect_and_authenticate(
         Vec::new()
     };
 
-    if try_ssh_agent_auth(&mut session, &cfg.user, &allowed_pubkeys, rsa_hash).await {
-        return Ok((session, rtt_ms));
+    if try_ssh_agent_auth(session, &hop.user, &allowed_pubkeys, rsa_hash).await {
+        return Ok(());
     }
 
     Err(ConnectionState::AuthFailed {
-        detail: format!("SSH 公钥认证未通过 ({}@{})", cfg.user, cfg.hostname),
+        detail: format!("SSH 公钥认证未通过 ({}@{})", hop.user, hop.hostname),
     })
 }
 
@@ -769,8 +1071,13 @@ impl LocalDockerTunnel {
         }
     }
 
-    fn cleanup(self) {
-        if let Some(ab) = self.abort_handle {
+}
+
+/// Dropping the tunnel (including when the node task is cancelled) stops the listener and removes
+/// the local socket file.
+impl Drop for LocalDockerTunnel {
+    fn drop(&mut self) {
+        if let Some(ab) = self.abort_handle.take() {
             ab.abort();
         }
         #[cfg(unix)]
@@ -783,19 +1090,41 @@ impl LocalDockerTunnel {
 async fn run_connected_node_session(
     cfg: &ServerConfig,
     session: Arc<russh::client::Handle<SshClientHandler>>,
+    route_idx: usize,
     event_tx: &mut futures_mpsc::Sender<BackendEvent>,
     docker_clients: &SharedDockerClients,
     tray_stats: &SharedTrayStats,
     wake_rx: &mut watch::Receiver<u64>,
-) -> Result<(), String> {
-    let host_channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开采集通道失败: {}", e))?;
-    host_channel
-        .exec(true, REMOTE_STREAM_SCRIPT)
-        .await
-        .map_err(|e| format!("启动远端只读采集流失败: {}", e))?;
+) -> SessionExit {
+    let host_channel = match session.channel_open_session().await {
+        Ok(ch) => ch,
+        Err(e) => return SessionExit::Lost(format!("打开采集通道失败: {}", e)),
+    };
+    if let Err(e) = host_channel.exec(true, REMOTE_STREAM_SCRIPT).await {
+        return SessionExit::Lost(format!("启动远端只读采集流失败: {}", e));
+    }
+
+    // On a fallback route, periodically retry the preferred routes; a successful probe hands over
+    // its authenticated link so the switch has no offline gap.
+    let (probe_tx, mut probe_rx) = oneshot::channel::<SshLink>();
+    let mut probe_pending = route_idx > 0;
+    let _probe_guard = probe_pending.then(|| {
+        let alias = cfg.alias.clone();
+        let routes = cfg.route_list();
+        let join = tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + PREFERRED_ROUTE_PROBE_INTERVAL;
+            let mut tick = tokio::time::interval_at(start, PREFERRED_ROUTE_PROBE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Ok(link) = connect_routes(&alias, &routes, route_idx).await {
+                    let _ = probe_tx.send(link);
+                    break;
+                }
+            }
+        });
+        AbortOnDrop(join.abort_handle())
+    });
 
     let mut host_reader = BufReader::new(host_channel.into_stream());
     let tunnel = LocalDockerTunnel::start(&cfg.alias, session.clone()).await;
@@ -885,6 +1214,7 @@ async fn run_connected_node_session(
             }
         }
     });
+    let _docker_guard = AbortOnDrop(docker_task_join.abort_handle());
 
     let mut host_parser = HostStreamStatefulParser::new();
     let mut frame_buf = String::with_capacity(16 * 1024);
@@ -894,7 +1224,7 @@ async fn run_connected_node_session(
         tokio::select! {
             read_res = tokio::time::timeout(Duration::from_secs(35), host_reader.read_line(&mut line_buf)) => {
                 match read_res {
-                    Ok(Ok(0)) => break Err("远端 SSH 采集流已关闭".to_string()),
+                    Ok(Ok(0)) => break SessionExit::Lost("远端 SSH 采集流已关闭".to_string()),
                     Ok(Ok(_)) => {
                         if line_buf.trim() == FRAME_END_MARKER {
                             let (sys_info, metrics, raw_sockets) = host_parser.parse_frame(&frame_buf);
@@ -930,20 +1260,24 @@ async fn run_connected_node_session(
                         }
                         line_buf.clear();
                     }
-                    Ok(Err(e)) => break Err(format!("读取 SSH 流出错: {}", e)),
-                    Err(_) => break Err("远端采集流心跳超时 (35s)".to_string()),
+                    Ok(Err(e)) => break SessionExit::Lost(format!("读取 SSH 流出错: {}", e)),
+                    Err(_) => break SessionExit::Lost("远端采集流心跳超时 (35s)".to_string()),
                 }
             }
             _ = wake_rx.changed() => {
-                break Err("手动触发重新连接".to_string());
+                break SessionExit::Lost("手动触发重新连接".to_string());
+            }
+            probe = &mut probe_rx, if probe_pending => {
+                match probe {
+                    Ok(link) => break SessionExit::Switch(link),
+                    Err(_) => probe_pending = false,
+                }
             }
         }
     };
 
-    docker_task_join.abort();
-    if let Some(t) = tunnel {
-        t.cleanup();
-    }
+    drop(_docker_guard);
+    drop(tunnel);
     exit_res
 }
 
@@ -963,6 +1297,11 @@ fn runtime_sock_dir() -> PathBuf {
 
 #[cfg(unix)]
 fn prepare_node_unix_socket_path(alias: &str) -> PathBuf {
+    // Unique per connection so a cancelled old session's cleanup can never delete the socket of
+    // a freshly restarted one for the same alias.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let safe: String = alias
         .chars()
         .map(|c| {
@@ -973,7 +1312,7 @@ fn prepare_node_unix_socket_path(alias: &str) -> PathBuf {
             }
         })
         .collect();
-    runtime_sock_dir().join(format!("docker-{}.sock", safe))
+    runtime_sock_dir().join(format!("docker-{}-{}.sock", safe, seq))
 }
 
 pub fn cleanup_runtime_sock_dir() {

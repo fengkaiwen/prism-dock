@@ -1344,6 +1344,15 @@ fn view_sidebar_node_card<'a>(
 
     let mut card_col = column![top_row, addr_line].spacing(4);
 
+    if let Some(hint) = route_hint(node) {
+        card_col = card_col.push(
+            text(hint)
+                .size(10.5)
+                .color(pal.primary)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+
     if let Some(ref note) = node.config.comment_note {
         let short_note: String = note.chars().take(28).collect();
         card_col = card_col.push(text(short_note).size(10.5).color(pal.fg_muted));
@@ -1611,22 +1620,32 @@ fn view_floating_header_bar(
             pal.destructive
         };
         let meta = if node.connection.is_online() && !node.sys_info.os_name.is_empty() {
-            format!(
+            let mut m = format!(
                 "{} · {} ({}) · {} 核 · 运行 {}",
                 node.sys_info.hostname,
                 node.sys_info.os_name,
                 node.sys_info.arch,
                 node.sys_info.cpu_cores.max(1),
                 format_uptime(node.sys_info.uptime_secs)
-            )
+            );
+            if let Some(hint) = route_hint(node) {
+                m.push_str(" · ");
+                m.push_str(&hint);
+            }
+            m
         } else {
-            format!(
+            let mut m = format!(
                 "{}@{}:{} {}",
                 node.config.user,
                 node.config.hostname,
                 node.config.port,
                 node.config.comment_note.as_deref().unwrap_or("")
-            )
+            );
+            if let Some(hint) = route_hint(node) {
+                m.push_str(" · ");
+                m.push_str(&hint);
+            }
+            m
         };
         let title_row = row![
             text(&node.config.alias)
@@ -1826,6 +1845,15 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
         .detail_message()
         .unwrap_or("正在建立加密 SSH 会话并启动无侵入只读采样流...");
 
+    let route_suffix = if node.config.shows_route() {
+        format!(
+            "\n连接线路 (按优先级): {}",
+            node.config.routes_summary()
+        )
+    } else {
+        String::new()
+    };
+
     let card = container(
         column![
             row![
@@ -1841,8 +1869,8 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
             .spacing(8)
             .align_y(Alignment::Center),
             text(format!(
-                "连接地址: {}@{}:{}",
-                node.config.user, node.config.hostname, node.config.port
+                "连接地址: {}@{}:{}{}",
+                node.config.user, node.config.hostname, node.config.port, route_suffix
             ))
             .size(12.5)
             .color(pal.fg_secondary)
@@ -3600,6 +3628,30 @@ pub(crate) fn tinted_pill<'a>(
             ..Default::default()
         })
         .into()
+}
+
+/// Route hint for multi-route / jump-host nodes: the active route when online (marked when it is a
+/// fallback), otherwise all candidate routes in priority order.
+fn route_hint(node: &NodeViewState) -> Option<String> {
+    if !node.config.shows_route() {
+        return None;
+    }
+    match &node.connection {
+        ConnectionState::Online { route: Some(r), .. } => {
+            let is_fallback = node
+                .config
+                .routes
+                .first()
+                .map(|primary| &primary.label() != r)
+                .unwrap_or(false);
+            Some(if is_fallback {
+                format!("线路: {} · 备用", r)
+            } else {
+                format!("线路: {}", r)
+            })
+        }
+        _ => Some(format!("线路: {}", node.config.routes_summary())),
+    }
 }
 
 fn mini_bar<'a>(pct: f32, color: Color, pal: GlassPalette) -> Element<'a, Message> {

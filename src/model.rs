@@ -5,15 +5,88 @@ use std::path::PathBuf;
 pub const MAX_HISTORY_POINTS: usize = 900; // ~30 minutes @ 2s interval
 pub const MAX_LOG_LINES: usize = 1500;
 
-#[derive(Debug, Clone)]
-pub struct ServerConfig {
+/// One SSH endpoint (a jump host or the final target) with its resolved auth parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshHop {
+    /// `Host` alias (or raw `ProxyJump` spec) this hop was resolved from.
     pub alias: String,
     pub hostname: String,
     pub port: u16,
     pub user: String,
     pub identity_files: Vec<PathBuf>,
     pub identities_only: bool,
+}
+
+/// A way to reach a node: optional `ProxyJump` chain (in connection order) followed by the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshRoute {
+    pub target: SshHop,
+    pub jumps: Vec<SshHop>,
+}
+
+impl SshRoute {
+    pub fn is_direct(&self) -> bool {
+        self.jumps.is_empty()
+    }
+
+    /// Human-readable route label, e.g. `直连 192.168.31.172` or `经 server-145 跳板`.
+    pub fn label(&self) -> String {
+        if self.jumps.is_empty() {
+            format!("直连 {}", self.target.hostname)
+        } else {
+            let chain: Vec<&str> = self.jumps.iter().map(|h| h.alias.as_str()).collect();
+            format!("经 {} 跳板", chain.join(" → "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub alias: String,
+    /// Top-level fields mirror the primary route's target (`routes[0].target`).
+    pub hostname: String,
+    pub port: u16,
+    pub user: String,
+    pub identity_files: Vec<PathBuf>,
+    pub identities_only: bool,
     pub comment_note: Option<String>,
+    /// Candidate routes in priority order (never empty). `routes[1..]` are fallbacks merged from
+    /// other `Host` blocks whose `HostKeyAlias` points at this node.
+    pub routes: Vec<SshRoute>,
+}
+
+impl ServerConfig {
+    /// Candidate routes; falls back to a single direct route built from the top-level fields.
+    pub fn route_list(&self) -> Vec<SshRoute> {
+        if !self.routes.is_empty() {
+            return self.routes.clone();
+        }
+        vec![SshRoute {
+            target: SshHop {
+                alias: self.alias.clone(),
+                hostname: self.hostname.clone(),
+                port: self.port,
+                user: self.user.clone(),
+                identity_files: self.identity_files.clone(),
+                identities_only: self.identities_only,
+            },
+            jumps: Vec::new(),
+        }]
+    }
+
+    /// Whether the UI should show which route is in use (multi-route or jump-host nodes).
+    pub fn shows_route(&self) -> bool {
+        self.routes.len() > 1 || self.routes.iter().any(|r| !r.is_direct())
+    }
+
+    /// Summary of all candidate routes, e.g. `直连 192.168.31.172 / 经 server-145 跳板`.
+    pub fn routes_summary(&self) -> String {
+        self.routes
+            .iter()
+            .map(|r| r.label())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +95,8 @@ pub enum ConnectionState {
     Online {
         rtt_ms: u32,
         connected_at: String,
+        /// Route currently in use; `None` for plain single direct-route nodes.
+        route: Option<String>,
     },
     MissingKey {
         missing_path: String,

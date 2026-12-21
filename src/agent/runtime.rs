@@ -631,7 +631,7 @@ mod tests {
         snaps.insert(
             "web".to_string(),
             NodeSnapshot {
-                connection: Some(crate::model::ConnectionState::Online { rtt_ms: 1, connected_at: "0".into() }),
+                connection: Some(crate::model::ConnectionState::Online { rtt_ms: 1, connected_at: "0".into(), route: None }),
                 ..Default::default()
             },
         );

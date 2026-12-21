@@ -5,12 +5,13 @@ use super::exec::run_remote;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-async fn session() -> Option<crate::agent::runtime::SshHandle> {
+/// Returns the full link (target + jump sessions) so jump hosts stay alive; derefs to the handle.
+async fn session() -> Option<crate::ssh_worker::SshLink> {
     let alias = std::env::var("PRISMDOCK_LIVE_ALIAS").ok()?;
     let cfg = crate::ssh_config::discover_servers_from_default()
         .into_iter()
         .find(|s| s.alias == alias)?;
-    crate::ssh_worker::connect_and_authenticate(&cfg).await.ok().map(|(h, _)| h)
+    crate::ssh_worker::connect_and_authenticate(&cfg).await.ok()
 }
 
 #[tokio::test]
