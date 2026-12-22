@@ -1,24 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod alerts;
 mod collector_docker;
 mod collector_host;
 mod correlator;
+mod health;
 mod model;
 mod ssh_config;
 mod ssh_host_key;
 mod ssh_manage;
 mod ssh_worker;
+mod storage;
 mod theme;
 mod tray;
 mod ui;
 mod ui_agent;
+mod ui_alerts;
 mod ui_chart;
 
 use crate::correlator::correlate_topology;
 use crate::model::{
     format_bytes, format_rate_bps, format_uptime, BackendCommand, BackendEvent, ConnectionState,
-    DockerSnapshot, HostMetricsSample, RawHostListeningSocket, ServerConfig, SystemInfo,
+    DockerSnapshot, HostMetricsSample, NodeHealthReport, RawHostListeningSocket, ServerConfig,
+    SystemInfo,
 };
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -62,6 +67,7 @@ async fn run_headless_verification() {
         metrics: Option<HostMetricsSample>,
         sockets: Vec<RawHostListeningSocket>,
         docker: Option<DockerSnapshot>,
+        health: Option<NodeHealthReport>,
     }
 
     let mut nodes: HashMap<String, Snap> = HashMap::new();
@@ -85,6 +91,7 @@ async fn run_headless_verification() {
                                 metrics: None,
                                 sockets: Vec::new(),
                                 docker: None,
+                                health: None,
                             },
                         );
                     }
@@ -109,6 +116,11 @@ async fn run_headless_verification() {
                 BackendEvent::NodeDockerUpdated { alias, docker } => {
                     if let Some(n) = nodes.get_mut(&alias) {
                         n.docker = Some(docker);
+                    }
+                }
+                BackendEvent::NodeHealthUpdated { alias, health } => {
+                    if let Some(n) = nodes.get_mut(&alias) {
+                        n.health = Some(health);
                     }
                 }
                 _ => {}
@@ -139,6 +151,17 @@ async fn run_headless_verification() {
                 current,
                 n.cfg.routes_summary()
             );
+        }
+        if let Some(ref h) = n.health {
+            println!(
+                "  健康结论: {} [{}] {}",
+                h.level.emoji(),
+                h.level.label_cn(),
+                h.headline
+            );
+            for issue in &h.issues {
+                println!("    ! [{}] {}", issue.level.label_cn(), issue.title);
+            }
         }
         if let Some(err) = n.conn.detail_message() {
             println!("  诊断详情: {}", err);
@@ -229,6 +252,7 @@ async fn run_headless_verification() {
 
     if let Some(tx) = cmd_tx {
         let _ = tx.send(BackendCommand::Shutdown);
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     ssh_worker::cleanup_runtime_sock_dir();
 }

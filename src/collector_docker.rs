@@ -5,7 +5,7 @@ use crate::model::{
 use bollard::container::LogOutput;
 use bollard::models::{
     ContainerStatsResponse, ContainerSummaryStateEnum, HealthStatusEnum, PortSummary,
-    PortSummaryTypeEnum,
+    PortSummaryTypeEnum, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     ListContainersOptionsBuilder, LogsOptionsBuilder, StatsOptionsBuilder,
@@ -15,12 +15,26 @@ use futures::channel::mpsc as futures_mpsc;
 use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Debug, Clone, Default)]
+struct CachedStoppedInspect {
+    state_sig: String,
+    last_tick: u64,
+    restart_count: u32,
+    exit_code: Option<i64>,
+    oom_killed: bool,
+    finished_at: Option<i64>,
+    restart_policy: Option<String>,
+    network_mode: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct DockerCollectorState {
     /// container_id -> (prev_container_cpu_ns, prev_system_cpu_ns)
     prev_cpu: HashMap<String, (u64, u64)>,
     /// container_id -> (cached main process string, cached PID set)
     cached_top: HashMap<String, (String, HashSet<u32>)>,
+    /// container_id -> cached inspect fields for stopped containers (avoids polling them every tick)
+    cached_stopped: HashMap<String, CachedStoppedInspect>,
     pub tick_count: u64,
     docker_version: Option<String>,
 }
@@ -89,16 +103,39 @@ pub async fn poll_docker_snapshot(
         }
     };
 
-    let refresh_top = state.tick_count % 3 == 0;
-    state.tick_count = state.tick_count.wrapping_add(1);
+    let curr_tick = state.tick_count;
+    let refresh_top = curr_tick % 3 == 0;
+    state.tick_count = curr_tick.wrapping_add(1);
 
-    // Inspect + one-shot Stats + optional Top concurrently across running containers
+    // Inspect + one-shot Stats + optional Top concurrently across running containers,
+    // plus lazy inspect for stopped containers when their state/status changes or every 12 ticks.
+    let cached_stopped_ref = &state.cached_stopped;
     let futs = summaries.iter().map(|sum| {
         let id = sum.id.clone().unwrap_or_default();
         let is_running = matches!(sum.state, Some(ContainerSummaryStateEnum::RUNNING));
+        let state_sig = format!("{:?}|{}", sum.state, sum.status.as_deref().unwrap_or(""));
+        let need_stopped_inspect = !is_running
+            && !id.is_empty()
+            && match cached_stopped_ref.get(&id) {
+                None => true,
+                Some(c) => c.state_sig != state_sig || curr_tick.saturating_sub(c.last_tick) >= 12,
+            };
         async move {
-            if !is_running || id.is_empty() {
+            if id.is_empty() {
                 return (id, None, None, None);
+            }
+            if !is_running {
+                if !need_stopped_inspect {
+                    return (id, None, None, None);
+                }
+                let ins = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    docker.inspect_container(&id, None),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                return (id, ins, None, None);
             }
             let inspect_fut =
                 tokio::time::timeout(std::time::Duration::from_secs(4), docker.inspect_container(&id, None));
@@ -177,16 +214,38 @@ pub async fn poll_docker_snapshot(
             .and_then(|hc| hc.network_mode)
             .unwrap_or_else(|| "default".to_string());
 
+        let state_sig = format!("{:?}|{}", sum.state, status_text);
+        let is_running = matches!(sum.state, Some(ContainerSummaryStateEnum::RUNNING));
         let (inspect_opt, stats_opt, top_opt) = detail_map.remove(&id).unwrap_or((None, None, None));
 
         let mut root_pid: Option<u32> = None;
         let mut health: Option<String> = None;
+        let mut restart_count: u32 = 0;
+        let mut exit_code: Option<i64> = None;
+        let mut oom_killed = false;
+        let mut finished_at: Option<i64> = None;
+        let mut restart_policy: Option<String> = None;
+
         if let Some(ins) = inspect_opt {
+            if let Some(rc) = ins.restart_count {
+                if rc > 0 {
+                    restart_count = rc as u32;
+                }
+            }
             if let Some(hc) = ins.host_config {
                 if let Some(nm) = hc.network_mode {
                     if !nm.is_empty() {
                         network_mode = nm;
                     }
+                }
+                if let Some(rp) = hc.restart_policy {
+                    restart_policy = rp.name.map(|n| match n {
+                        RestartPolicyNameEnum::ALWAYS => "always".to_string(),
+                        RestartPolicyNameEnum::UNLESS_STOPPED => "unless-stopped".to_string(),
+                        RestartPolicyNameEnum::ON_FAILURE => "on-failure".to_string(),
+                        RestartPolicyNameEnum::NO => "no".to_string(),
+                        RestartPolicyNameEnum::EMPTY => "no".to_string(),
+                    });
                 }
             }
             if let Some(st) = ins.state {
@@ -195,6 +254,9 @@ pub async fn poll_docker_snapshot(
                         root_pid = Some(p as u32);
                     }
                 }
+                exit_code = st.exit_code;
+                oom_killed = st.oom_killed.unwrap_or(false);
+                finished_at = st.finished_at.as_deref().and_then(parse_docker_rfc3339);
                 if let Some(h) = st.health {
                     health = match h.status {
                         Some(HealthStatusEnum::HEALTHY) => Some("healthy".to_string()),
@@ -202,6 +264,34 @@ pub async fn poll_docker_snapshot(
                         Some(HealthStatusEnum::STARTING) => Some("starting".to_string()),
                         _ => None,
                     };
+                }
+            }
+            if !is_running {
+                state.cached_stopped.insert(
+                    id.clone(),
+                    CachedStoppedInspect {
+                        state_sig,
+                        last_tick: curr_tick,
+                        restart_count,
+                        exit_code,
+                        oom_killed,
+                        finished_at,
+                        restart_policy: restart_policy.clone(),
+                        network_mode: Some(network_mode.clone()),
+                    },
+                );
+            } else {
+                state.cached_stopped.remove(&id);
+            }
+        } else if !is_running {
+            if let Some(cached) = state.cached_stopped.get(&id) {
+                restart_count = cached.restart_count;
+                exit_code = cached.exit_code;
+                oom_killed = cached.oom_killed;
+                finished_at = cached.finished_at;
+                restart_policy = cached.restart_policy.clone();
+                if let Some(ref nm) = cached.network_mode {
+                    network_mode = nm.clone();
                 }
             }
         }
@@ -268,8 +358,16 @@ pub async fn poll_docker_snapshot(
             blk_read_bytes,
             blk_write_bytes,
             ports,
+            restart_count,
+            exit_code,
+            oom_killed,
+            finished_at,
+            restart_policy,
         });
     }
+
+    let active_ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
+    state.cached_stopped.retain(|k, _| active_ids.contains(k.as_str()));
 
     (
         DockerSnapshot {
@@ -280,6 +378,17 @@ pub async fn poll_docker_snapshot(
         },
         all_container_pids,
     )
+}
+
+fn parse_docker_rfc3339(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("0001-01-01") {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .filter(|&ts| ts > 0)
 }
 
 fn extract_top_info(

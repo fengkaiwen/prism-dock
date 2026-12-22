@@ -382,6 +382,11 @@ mod tests {
                 blk_read_bytes: 0,
                 blk_write_bytes: 0,
                 ports: vec![], // empty in Docker ps for host network!
+                restart_count: 0,
+                exit_code: None,
+                oom_killed: false,
+                finished_at: None,
+                restart_policy: None,
             },
             ContainerServiceInfo {
                 id: nginx_id.clone(),
@@ -418,6 +423,11 @@ mod tests {
                     cgroup_hint: None,
                     service_hint: String::new(),
                 }],
+                restart_count: 0,
+                exit_code: None,
+                oom_killed: false,
+                finished_at: None,
+                restart_policy: None,
             },
         ];
 

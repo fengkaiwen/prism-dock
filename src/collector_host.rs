@@ -42,9 +42,25 @@ while :; do
   cat /proc/net/dev 2>/dev/null
   printf '===DISKIO===\n'
   cat /proc/diskstats 2>/dev/null
+  printf '===OOM===\n'
+  grep -m1 '^oom_kill ' /proc/vmstat 2>/dev/null
   if [ $((tick % 10)) -eq 0 ]; then
     printf '===DF===\n'
     $to df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || $to df -PT -B1 2>/dev/null
+    printf '===DFI===\n'
+    $to df -Pi -x tmpfs -x devtmpfs -x overlay -x squashfs -x nfs -x nfs4 -x cifs 2>/dev/null
+  fi
+  if [ $((tick % 15)) -eq 0 ]; then
+    printf '===REBOOT===\n'
+    [ -f /var/run/reboot-required ] && echo 1 || echo 0
+    printf '===FAILED_UNITS===\n'
+    if command -v systemctl >/dev/null 2>&1; then
+      $to systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | head -n 10
+    fi
+    printf '===SSH_FAIL===\n'
+    if command -v journalctl >/dev/null 2>&1; then
+      $to journalctl -u ssh -u sshd --since "10 minutes ago" --no-pager -q 2>/dev/null | grep -cE 'Failed password|Invalid user|authentication failure' || true
+    fi
   fi
   printf '===SS===\n'
   ss_out=$($to ss -H -tulnp 2>/dev/null)
@@ -113,6 +129,11 @@ pub struct HostStreamStatefulParser {
     prev_disk_sectors: HashMap<String, (u64, u64)>,
     cached_disks: Vec<DiskMountInfo>,
     cached_gpu_procs: Vec<GpuProcess>,
+    prev_oom_kill: Option<u64>,
+    cached_max_inode: Option<(String, f32)>,
+    cached_failed_units: Vec<String>,
+    cached_reboot_required: bool,
+    cached_ssh_failed_10m: Option<u32>,
 }
 
 impl HostStreamStatefulParser {
@@ -162,6 +183,7 @@ impl HostStreamStatefulParser {
 
         let now = Local::now();
         let mut sample = HostMetricsSample {
+            timestamp_secs: now.timestamp(),
             time_label: now.format("%H:%M:%S").to_string(),
             ..Default::default()
         };
@@ -354,6 +376,50 @@ impl HostStreamStatefulParser {
             }
         }
         sample.disks = self.cached_disks.clone();
+
+        // OOM kill counter (`/proc/vmstat oom_kill`)
+        if let Some(oom_sec) = sections.get("OOM") {
+            if let Some(val) = oom_sec
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if let Some(prev) = self.prev_oom_kill {
+                    sample.oom_kill_delta = val.saturating_sub(prev);
+                }
+                self.prev_oom_kill = Some(val);
+                sample.oom_kill_count = Some(val);
+            }
+        }
+
+        // Highest inode usage (`df -Pi`)
+        if let Some(dfi_sec) = sections.get("DFI") {
+            self.cached_max_inode = parse_max_inode_usage(dfi_sec);
+        }
+        sample.max_inode_pct = self.cached_max_inode.clone();
+
+        // Reboot-required flag, failed systemd units, recent failed SSH logins (cached every ~30s)
+        if let Some(rb) = sections.get("REBOOT") {
+            self.cached_reboot_required = rb.trim() == "1";
+        }
+        sample.reboot_required = self.cached_reboot_required;
+
+        if let Some(fu) = sections.get("FAILED_UNITS") {
+            self.cached_failed_units = fu
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("UNIT") && !l.starts_with('●'))
+                .map(|l| l.to_string())
+                .collect();
+        }
+        sample.failed_units = self.cached_failed_units.clone();
+
+        if let Some(sf) = sections.get("SSH_FAIL") {
+            if let Some(n) = sf.trim().lines().last().and_then(|l| l.trim().parse::<u32>().ok()) {
+                self.cached_ssh_failed_10m = Some(n);
+            }
+        }
+        sample.ssh_failed_logins_10m = self.cached_ssh_failed_10m;
 
         // GPU (NVIDIA via nvidia-smi CSV, AMD via amdgpu sysfs)
         if let Some(nv) = sections.get("GPU_NV") {
@@ -573,6 +639,32 @@ fn is_whole_physical_disk(dev: &str) -> bool {
         return !dev.ends_with(|c: char| c.is_ascii_digit());
     }
     false
+}
+
+fn parse_max_inode_usage(dfi_sec: &str) -> Option<(String, f32)> {
+    let mut best: Option<(String, f32)> = None;
+    for line in dfi_sec.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let dev = cols[0];
+        if !dev.starts_with('/') {
+            continue;
+        }
+        let pct_str = cols[4].trim_end_matches('%');
+        let Ok(pct) = pct_str.parse::<f32>() else {
+            continue;
+        };
+        let mount = cols[5..].join(" ");
+        if mount.starts_with("/snap") || mount.starts_with("/run") {
+            continue;
+        }
+        if best.as_ref().map(|(_, p)| pct > *p).unwrap_or(true) {
+            best = Some((mount, pct));
+        }
+    }
+    best
 }
 
 fn parse_df_mounts(df_sec: &str) -> Vec<DiskMountInfo> {

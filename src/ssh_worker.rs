@@ -1,12 +1,15 @@
 use crate::agent::runtime::{spawn_agent_runtime, AgentDeps, SessionEntry, SharedSessions};
 use crate::agent::snapshot::SharedSnapshots;
+use crate::alerts::{dispatch_notification, send_test_notification, AlertManager, AlertSettings};
 use crate::collector_docker::{
     poll_docker_snapshot, stream_container_logs_task, DockerCollectorState,
 };
 use crate::collector_host::{HostStreamStatefulParser, FRAME_END_MARKER, REMOTE_STREAM_SCRIPT};
 use crate::correlator::correlate_topology;
+use crate::health::{evaluate_node_health, HealthEvalInput};
 use crate::model::{
-    BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, ServerConfig, SshHop, SshRoute,
+    BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, HealthLevel, HistoryRange,
+    NodeHealthReport, ServerConfig, SshHop, SshRoute,
 };
 use crate::ssh_config::{discover_servers_from_default, user_home_dir};
 pub(crate) use crate::ssh_host_key::SshClientHandler;
@@ -15,6 +18,7 @@ use crate::ssh_host_key::{
     remove_known_hosts_entries,
 };
 use crate::ssh_manage::{execute_server_deletion, provision_new_server_pipeline};
+use crate::storage::HistoryStore;
 use crate::tray::{PlatformTrayHandle, TrayNodeSummary};
 use bollard::Docker;
 use chrono::Local;
@@ -83,11 +87,28 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
     iced::stream::channel(256, async move |real_event_tx: futures_mpsc::Sender<BackendEvent>| {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
 
-        // Tap every backend event to keep the agent's node snapshots current.
+        // Tap every backend event to keep agent snapshots, health verdicts, history & alerts in sync.
         let snapshots: SharedSnapshots = Arc::new(RwLock::new(Default::default()));
         let sessions: SharedSessions = Arc::new(RwLock::new(HashMap::new()));
+        let tray_stats: SharedTrayStats = Arc::new(RwLock::new(HashMap::new()));
+        let history: Arc<tokio::sync::Mutex<HistoryStore>> =
+            Arc::new(tokio::sync::Mutex::new(HistoryStore::open_default()));
+        let alert_settings: Arc<RwLock<AlertSettings>> =
+            Arc::new(RwLock::new(AlertSettings::load()));
+        let (reeval_tx, reeval_rx) = watch::channel(0u64);
+        let headless_verify = std::env::args().any(|a| a == "--verify-once");
+
         let (tap_tx, tap_rx) = futures_mpsc::channel::<BackendEvent>(256);
-        tokio::spawn(forward_and_snapshot(tap_rx, real_event_tx, snapshots.clone()));
+        tokio::spawn(forward_and_snapshot(
+            tap_rx,
+            real_event_tx,
+            snapshots.clone(),
+            history.clone(),
+            alert_settings.clone(),
+            tray_stats.clone(),
+            reeval_rx,
+            !headless_verify,
+        ));
         let mut event_tx = tap_tx;
 
         let (agent_ev_tx, mut agent_ev_rx) = mpsc::unbounded_channel();
@@ -110,10 +131,18 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
         });
 
         let _ = event_tx.send(BackendEvent::Ready(cmd_tx.clone())).await;
+        {
+            let cfg = alert_settings.read().await.clone();
+            let _ = event_tx.send(BackendEvent::AlertSettingsLoaded(cfg)).await;
+            let now = Local::now().timestamp();
+            let recent = history.lock().await.recent_events(now - 86_400, 120);
+            let _ = event_tx
+                .send(BackendEvent::TimelineEventsUpdated(recent))
+                .await;
+        }
 
         let tray_handle = PlatformTrayHandle::spawn(event_tx.clone()).await;
         let docker_clients: SharedDockerClients = Arc::new(RwLock::new(HashMap::new()));
-        let tray_stats: SharedTrayStats = Arc::new(RwLock::new(HashMap::new()));
 
         let mut node_tasks: HashMap<String, NodeTask> = HashMap::new();
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
@@ -319,6 +348,54 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     )
                     .await;
                 }
+                BackendCommand::UpdateAlertSettings(new_cfg) => {
+                    if let Err(e) = new_cfg.save() {
+                        tracing::warn!("保存告警配置失败: {}", e);
+                    }
+                    *alert_settings.write().await = new_cfg.clone();
+                    let _ = event_tx
+                        .send(BackendEvent::AlertSettingsLoaded(new_cfg))
+                        .await;
+                    let next = *reeval_tx.borrow() + 1;
+                    let _ = reeval_tx.send(next);
+                }
+                BackendCommand::TestAlertChannel { channel, settings } => {
+                    let mut tx_res = event_tx.clone();
+                    tokio::spawn(async move {
+                        let ch_name = channel.label().to_string();
+                        match send_test_notification(channel, &settings).await {
+                            Ok(msg) => {
+                                let _ = tx_res
+                                    .send(BackendEvent::AlertTestResult {
+                                        channel: ch_name,
+                                        ok: true,
+                                        message: msg,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = tx_res
+                                    .send(BackendEvent::AlertTestResult {
+                                        channel: ch_name,
+                                        ok: false,
+                                        message: err,
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                BackendCommand::RequestNodeHistory { alias, range } => {
+                    let now = Local::now().timestamp();
+                    let samples = history.lock().await.load_history(&alias, range, now);
+                    let _ = event_tx
+                        .send(BackendEvent::NodeHistoryLoaded {
+                            alias,
+                            range,
+                            samples,
+                        })
+                        .await;
+                }
                 BackendCommand::Shutdown => {
                     if let Some(prev) = active_log_abort.take() {
                         prev.abort();
@@ -326,6 +403,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     for (_, task) in node_tasks.drain() {
                         task.abort.abort();
                     }
+                    history.lock().await.flush_all();
                     tray_handle.shutdown().await;
                     cleanup_runtime_sock_dir();
                     break;
@@ -339,44 +417,318 @@ async fn forward_and_snapshot(
     mut rx: futures_mpsc::Receiver<BackendEvent>,
     mut out: futures_mpsc::Sender<BackendEvent>,
     snapshots: SharedSnapshots,
+    history: Arc<tokio::sync::Mutex<HistoryStore>>,
+    alert_settings: Arc<RwLock<AlertSettings>>,
+    tray_stats: SharedTrayStats,
+    mut reeval_rx: watch::Receiver<u64>,
+    dispatch_alerts: bool,
 ) {
     use futures::StreamExt;
-    while let Some(ev) = rx.next().await {
-        {
-            let mut snaps = snapshots.write().await;
-            match &ev {
-                BackendEvent::ServersDiscovered(list) => {
-                    let keep: HashSet<&str> = list.iter().map(|s| s.alias.as_str()).collect();
-                    snaps.retain(|k, _| keep.contains(k.as_str()));
-                    for s in list {
-                        snaps.entry(s.alias.clone()).or_default().config = Some(s.clone());
+
+    let mut offline_since: HashMap<String, i64> = HashMap::new();
+    let mut has_ever_connected: HashSet<String> = HashSet::new();
+    let mut recent_oom_ts: HashMap<String, i64> = HashMap::new();
+    let mut prev_restart_counts: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut escalating_containers: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut disk_forecast_cache: HashMap<String, (i64, Option<f32>)> = HashMap::new();
+    let mut last_health: HashMap<String, NodeHealthReport> = HashMap::new();
+    let mut loaded_initial_history: HashSet<String> = HashSet::new();
+    let mut alert_mgr = AlertManager::default();
+
+    let mut periodic_tick = tokio::time::interval(Duration::from_secs(15));
+    periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        enum Wake {
+            Event(Option<BackendEvent>),
+            Periodic,
+            Reeval,
+        }
+        let wake = tokio::select! {
+            ev = rx.next() => Wake::Event(ev),
+            _ = periodic_tick.tick() => Wake::Periodic,
+            res = reeval_rx.changed() => {
+                if res.is_err() {
+                    continue;
+                }
+                Wake::Reeval
+            }
+        };
+
+        let now_ts = Local::now().timestamp();
+        let mut aliases_to_eval: Vec<String> = Vec::new();
+        let mut extra_events_recorded = false;
+        let mut post_forward_history: Vec<(String, Vec<crate::model::HostMetricsSample>)> =
+            Vec::new();
+
+        match wake {
+            Wake::Event(None) => break,
+            Wake::Event(Some(ev)) => {
+                {
+                    let mut snaps = snapshots.write().await;
+                    match &ev {
+                        BackendEvent::ServersDiscovered(list) => {
+                            let keep: HashSet<&str> =
+                                list.iter().map(|s| s.alias.as_str()).collect();
+                            snaps.retain(|k, _| keep.contains(k.as_str()));
+                            offline_since.retain(|k, _| keep.contains(k.as_str()));
+                            last_health.retain(|k, _| keep.contains(k.as_str()));
+                            for s in list {
+                                snaps.entry(s.alias.clone()).or_default().config = Some(s.clone());
+                                if loaded_initial_history.insert(s.alias.clone()) {
+                                    let samples = history.lock().await.load_history(
+                                        &s.alias,
+                                        HistoryRange::Min30,
+                                        now_ts,
+                                    );
+                                    if !samples.is_empty() {
+                                        post_forward_history.push((s.alias.clone(), samples));
+                                    }
+                                }
+                            }
+                        }
+                        BackendEvent::NodeConnectionChanged { alias, state } => {
+                            snaps.entry(alias.clone()).or_default().connection =
+                                Some(state.clone());
+                            if state.is_online() {
+                                has_ever_connected.insert(alias.clone());
+                                offline_since.remove(alias);
+                            } else if !matches!(state, ConnectionState::Connecting) {
+                                offline_since.entry(alias.clone()).or_insert(now_ts);
+                            }
+                            let mut h = history.lock().await;
+                            let mut next_id = || h.next_event_id();
+                            if let Some(te) = alert_mgr.process_connection_change(
+                                alias,
+                                state,
+                                now_ts,
+                                &mut next_id,
+                            ) {
+                                h.append_event(te);
+                                extra_events_recorded = true;
+                            }
+                            aliases_to_eval.push(alias.clone());
+                        }
+                        BackendEvent::NodeHostUpdated {
+                            alias,
+                            sys_info,
+                            metrics,
+                            raw_sockets,
+                        } => {
+                            let e = snaps.entry(alias.clone()).or_default();
+                            e.sys_info = sys_info.clone();
+                            e.latest = Some(metrics.clone());
+                            e.raw_sockets = raw_sockets.clone();
+                            if metrics.oom_kill_delta > 0 {
+                                recent_oom_ts.insert(alias.clone(), now_ts);
+                            }
+                            history.lock().await.record_sample(alias, metrics);
+                            aliases_to_eval.push(alias.clone());
+                        }
+                        BackendEvent::NodeDockerUpdated { alias, docker } => {
+                            snaps.entry(alias.clone()).or_default().docker = docker.clone();
+                            if docker.available {
+                                let prev_rc =
+                                    prev_restart_counts.entry(alias.clone()).or_default();
+                                let esc = escalating_containers.entry(alias.clone()).or_default();
+                                for c in &docker.containers {
+                                    if let Some(&old_rc) = prev_rc.get(&c.id) {
+                                        if c.restart_count > old_rc {
+                                            esc.insert(c.id.clone());
+                                        }
+                                    }
+                                    prev_rc.insert(c.id.clone(), c.restart_count);
+                                    if c.is_running()
+                                        && c.health.as_deref() != Some("unhealthy")
+                                        && c.restart_count == 0
+                                    {
+                                        esc.remove(&c.id);
+                                    }
+                                }
+                                let active_ids: HashSet<&str> =
+                                    docker.containers.iter().map(|c| c.id.as_str()).collect();
+                                prev_rc.retain(|id, _| active_ids.contains(id.as_str()));
+                                esc.retain(|id| active_ids.contains(id.as_str()));
+                            }
+                            let mut h = history.lock().await;
+                            let mut next_id = || h.next_event_id();
+                            let evs = alert_mgr.process_docker_transitions(
+                                alias,
+                                docker,
+                                now_ts,
+                                &mut next_id,
+                            );
+                            for te in evs {
+                                h.append_event(te);
+                                extra_events_recorded = true;
+                            }
+                            aliases_to_eval.push(alias.clone());
+                        }
+                        BackendEvent::ServerDeleted {
+                            alias,
+                            result: Ok(_),
+                        } => {
+                            snaps.remove(alias);
+                            offline_since.remove(alias);
+                            has_ever_connected.remove(alias);
+                            recent_oom_ts.remove(alias);
+                            prev_restart_counts.remove(alias);
+                            escalating_containers.remove(alias);
+                            disk_forecast_cache.remove(alias);
+                            last_health.remove(alias);
+                            loaded_initial_history.remove(alias);
+                            alert_mgr.remove_node(alias);
+                        }
+                        _ => {}
                     }
                 }
-                BackendEvent::NodeConnectionChanged { alias, state } => {
-                    snaps.entry(alias.clone()).or_default().connection = Some(state.clone());
+                if out.send(ev).await.is_err() {
+                    break;
                 }
-                BackendEvent::NodeHostUpdated {
-                    alias,
-                    sys_info,
-                    metrics,
-                    raw_sockets,
-                } => {
-                    let e = snaps.entry(alias.clone()).or_default();
-                    e.sys_info = sys_info.clone();
-                    e.latest = Some(metrics.clone());
-                    e.raw_sockets = raw_sockets.clone();
+                for (alias, samples) in post_forward_history {
+                    if out
+                        .send(BackendEvent::NodeHistoryLoaded {
+                            alias,
+                            range: HistoryRange::Min30,
+                            samples,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-                BackendEvent::NodeDockerUpdated { alias, docker } => {
-                    snaps.entry(alias.clone()).or_default().docker = docker.clone();
+            }
+            Wake::Periodic => {
+                // Re-evaluate all offline nodes so the 60s grace timer promotes to Critical.
+                for alias in offline_since.keys() {
+                    aliases_to_eval.push(alias.clone());
                 }
-                BackendEvent::ServerDeleted { alias, result: Ok(_) } => {
-                    snaps.remove(alias);
-                }
-                _ => {}
+            }
+            Wake::Reeval => {
+                let snaps = snapshots.read().await;
+                aliases_to_eval.extend(snaps.keys().cloned());
             }
         }
-        if out.send(ev).await.is_err() {
-            break;
+
+        if aliases_to_eval.is_empty() && !extra_events_recorded {
+            continue;
+        }
+
+        let cfg = alert_settings.read().await.clone();
+        for alias in aliases_to_eval {
+            // Refresh disk forecast at most every 5 minutes per node
+            let disk_days = match disk_forecast_cache.get(&alias) {
+                Some(&(cached_ts, val)) if now_ts.saturating_sub(cached_ts) < 300 => val,
+                _ => {
+                    let val = history
+                        .lock()
+                        .await
+                        .estimate_disk_days_to_full(&alias, now_ts);
+                    disk_forecast_cache.insert(alias.clone(), (now_ts, val));
+                    val
+                }
+            };
+
+            let report_opt = {
+                let snaps = snapshots.read().await;
+                snaps.get(&alias).map(|node| {
+                    let conn = node
+                        .connection
+                        .clone()
+                        .unwrap_or(ConnectionState::Connecting);
+                    let esc_vec: Vec<String> = escalating_containers
+                        .get(&alias)
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
+                    let docker_ref = if node.docker.available {
+                        Some(&node.docker)
+                    } else {
+                        None
+                    };
+                    evaluate_node_health(
+                        &HealthEvalInput {
+                            connection: &conn,
+                            offline_since_ts: offline_since.get(&alias).copied(),
+                            has_ever_connected: has_ever_connected.contains(&alias),
+                            now_ts,
+                            sys_info: &node.sys_info,
+                            latest: node.latest.as_ref(),
+                            recent_oom_ts: recent_oom_ts.get(&alias).copied(),
+                            docker: docker_ref,
+                            escalating_containers: &esc_vec,
+                            disk_days_to_full: disk_days,
+                        },
+                        &cfg.thresholds,
+                    )
+                })
+            };
+
+            let Some(report) = report_opt else {
+                continue;
+            };
+
+            let transition = {
+                let mut h = history.lock().await;
+                let mut next_id = || h.next_event_id();
+                let tr = alert_mgr.process_health_report(
+                    &alias,
+                    &report,
+                    &cfg,
+                    now_ts,
+                    &mut next_id,
+                );
+                for te in &tr.events {
+                    h.append_event(te.clone());
+                    extra_events_recorded = true;
+                }
+                tr
+            };
+
+            if dispatch_alerts {
+                for notif in transition.notifications {
+                    let settings_c = cfg.clone();
+                    tokio::spawn(async move {
+                        dispatch_notification(&settings_c, &notif).await;
+                    });
+                }
+            }
+
+            {
+                let mut guard = tray_stats.write().await;
+                if let Some(entry) = guard.get_mut(&alias) {
+                    entry.level = report.level;
+                    if report.level != HealthLevel::Healthy {
+                        entry.summary = report.headline.clone();
+                    }
+                }
+            }
+
+            let changed = last_health.get(&alias) != Some(&report);
+            if changed {
+                last_health.insert(alias.clone(), report.clone());
+                if out
+                    .send(BackendEvent::NodeHealthUpdated {
+                        alias,
+                        health: report,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        if extra_events_recorded {
+            let recent = history.lock().await.recent_events(now_ts - 86_400, 120);
+            if out
+                .send(BackendEvent::TimelineEventsUpdated(recent))
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
     }
 }
@@ -432,6 +784,7 @@ async fn sync_nodes_incremental(
                 TrayNodeSummary {
                     alias: alias.clone(),
                     online: false,
+                    level: HealthLevel::Healthy,
                     summary: "连接中...".to_string(),
                 },
             );
@@ -606,11 +959,21 @@ async fn update_node_status(
 ) {
     {
         let mut guard = tray_stats.write().await;
+        let level = match &state {
+            ConnectionState::Online { .. } | ConnectionState::Connecting => HealthLevel::Healthy,
+            ConnectionState::HostKeyChanged { .. }
+            | ConnectionState::MissingKey { .. }
+            | ConnectionState::AuthFailed { .. } => HealthLevel::Critical,
+            ConnectionState::Timeout { .. } | ConnectionState::Offline { .. } => {
+                HealthLevel::Warning
+            }
+        };
         guard.insert(
             alias.to_string(),
             TrayNodeSummary {
                 alias: alias.to_string(),
                 online: state.is_online(),
+                level,
                 summary: state.short_label(),
             },
         );
@@ -1284,16 +1647,35 @@ async fn run_connected_node_session(
 
                             {
                                 let mut guard = tray_stats.write().await;
+                                let prev_level = guard
+                                    .get(&cfg.alias)
+                                    .map(|e| e.level)
+                                    .unwrap_or(HealthLevel::Healthy);
+                                let summary = if prev_level == HealthLevel::Healthy {
+                                    format!(
+                                        "CPU {:.0}% · RAM {:.0}%",
+                                        metrics.cpu_total_pct,
+                                        metrics.mem_pct()
+                                    )
+                                } else {
+                                    guard
+                                        .get(&cfg.alias)
+                                        .map(|e| e.summary.clone())
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "CPU {:.0}% · RAM {:.0}%",
+                                                metrics.cpu_total_pct,
+                                                metrics.mem_pct()
+                                            )
+                                        })
+                                };
                                 guard.insert(
                                     cfg.alias.clone(),
                                     TrayNodeSummary {
                                         alias: cfg.alias.clone(),
                                         online: true,
-                                        summary: format!(
-                                            "CPU {:.0}% · RAM {:.0}%",
-                                            metrics.cpu_total_pct,
-                                            metrics.mem_pct()
-                                        ),
+                                        level: prev_level,
+                                        summary,
                                     },
                                 );
                             }

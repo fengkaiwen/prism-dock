@@ -3,7 +3,6 @@ use crate::theme::{with_alpha, GlassPalette};
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme};
-use std::collections::VecDeque;
 
 /// Z0 Canvas: renders Wayland translucent base sheet + Apple Liquid Glass ambient radial light orbs
 /// + GPUI Kit's signature faded 56px architectural micro-grid.
@@ -123,8 +122,9 @@ pub enum ChartKind {
 }
 
 pub struct MetricAreaChart<'a> {
-    pub samples: &'a VecDeque<HostMetricsSample>,
+    pub samples: &'a [HostMetricsSample],
     pub kind: ChartKind,
+    pub gap_threshold_secs: i64,
     pub ui_font: Font,
     pub palette: GlassPalette,
 }
@@ -228,10 +228,18 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
             ..Text::default()
         });
 
-        let window_cap = 120usize;
         let len = self.samples.len();
-        let start_idx = len.saturating_sub(window_cap);
-        let visible_count = len - start_idx;
+        let max_draw = 360usize;
+        let stride = if len > max_draw {
+            (len as f64 / max_draw as f64).ceil() as usize
+        } else {
+            1
+        };
+        let mut indices: Vec<usize> = (0..len).step_by(stride).collect();
+        if indices.last().copied() != Some(len - 1) {
+            indices.push(len - 1);
+        }
+        let visible_count = indices.len();
 
         let extract_vals = |s: &HostMetricsSample| -> (f64, Option<f64>) {
             match self.kind {
@@ -246,11 +254,21 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
             }
         };
 
-        let x_for = |i: usize| -> f32 {
+        // Use real timestamps for the x-axis whenever samples carry timestamps spanning > 0s,
+        // so offline periods appear proportionally as empty gaps instead of compressed lines.
+        let t_first = self.samples[indices[0]].timestamp_secs;
+        let t_last = self.samples[*indices.last().unwrap()].timestamp_secs;
+        let use_time_axis = t_first > 0 && t_last > t_first;
+        let t_span = (t_last - t_first).max(1) as f32;
+        let gap_thresh = self.gap_threshold_secs.max(10);
+
+        let x_for = |pos_i: usize, sample: &HostMetricsSample| -> f32 {
             if visible_count <= 1 {
                 w
+            } else if use_time_axis && sample.timestamp_secs >= t_first {
+                ((sample.timestamp_secs - t_first) as f32 / t_span).clamp(0.0, 1.0) * w
             } else {
-                (i as f32 / (visible_count - 1) as f32) * w
+                (pos_i as f32 / (visible_count - 1) as f32) * w
             }
         };
         let y_for = |val: f64| -> f32 {
@@ -261,50 +279,60 @@ impl<'a, Message> canvas::Program<Message> for MetricAreaChart<'a> {
         let fill_alpha_pri = if p.is_light { 0.16 } else { 0.22 };
         let fill_alpha_sec = if p.is_light { 0.10 } else { 0.13 };
 
-        if let Some(sec_col) = secondary_color {
-            let mut sec_pts = Vec::with_capacity(visible_count);
-            for (i, idx) in (start_idx..len).enumerate() {
-                if let (_, Some(v2)) = extract_vals(&self.samples[idx]) {
-                    sec_pts.push(Point::new(x_for(i), y_for(v2)));
-                }
+        // Split into contiguous segments separated by offline gaps (`dt > gap_thresh`).
+        let mut pri_segments: Vec<Vec<Point>> = Vec::new();
+        let mut sec_segments: Vec<Vec<Point>> = Vec::new();
+        let mut all_pri_pts: Vec<(usize, Point)> = Vec::with_capacity(visible_count);
+
+        let mut prev_ts: Option<i64> = None;
+        for (pos_i, &idx) in indices.iter().enumerate() {
+            let s = &self.samples[idx];
+            let is_gap = use_time_axis
+                && prev_ts
+                    .map(|pt| s.timestamp_secs.saturating_sub(pt) > gap_thresh)
+                    .unwrap_or(false);
+            if pri_segments.is_empty() || is_gap {
+                pri_segments.push(Vec::new());
+                sec_segments.push(Vec::new());
             }
-            draw_area_and_line(
-                &mut frame,
-                &sec_pts,
-                pad_top + plot_h,
-                sec_col,
-                fill_alpha_sec,
-                1.5,
-            );
+            let x = x_for(pos_i, s);
+            let (v1, v2_opt) = extract_vals(s);
+            let pt1 = Point::new(x, y_for(v1));
+            pri_segments.last_mut().unwrap().push(pt1);
+            all_pri_pts.push((idx, pt1));
+            if let Some(v2) = v2_opt {
+                sec_segments.last_mut().unwrap().push(Point::new(x, y_for(v2)));
+            }
+            if s.timestamp_secs > 0 {
+                prev_ts = Some(s.timestamp_secs);
+            }
         }
 
-        let mut pri_pts = Vec::with_capacity(visible_count);
-        for (i, idx) in (start_idx..len).enumerate() {
-            let (v1, _) = extract_vals(&self.samples[idx]);
-            pri_pts.push(Point::new(x_for(i), y_for(v1)));
+        if let Some(sec_col) = secondary_color {
+            for seg in &sec_segments {
+                draw_area_and_line(&mut frame, seg, pad_top + plot_h, sec_col, fill_alpha_sec, 1.5);
+            }
         }
-        draw_area_and_line(
-            &mut frame,
-            &pri_pts,
-            pad_top + plot_h,
-            primary_color,
-            fill_alpha_pri,
-            2.0,
-        );
+        for seg in &pri_segments {
+            draw_area_and_line(&mut frame, seg, pad_top + plot_h, primary_color, fill_alpha_pri, 2.0);
+        }
 
-        // Hover crosshair & glass tooltip pill
+        // Hover crosshair & glass tooltip pill (pick sample closest to cursor X)
         if let Some(pos) = cursor.position_in(bounds) {
-            if visible_count > 0 {
-                let hover_i = if visible_count == 1 {
-                    0
-                } else {
-                    (((pos.x / w).clamp(0.0, 1.0)) * (visible_count - 1) as f32).round() as usize
-                }
-                .min(visible_count - 1);
+            if !all_pri_pts.is_empty() {
+                let &(sample_idx, pt) = all_pri_pts
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.1.x - pos.x)
+                            .abs()
+                            .partial_cmp(&(b.1.x - pos.x).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap();
 
-                let sample = &self.samples[start_idx + hover_i];
-                let hx = pri_pts[hover_i].x;
-                let hy = pri_pts[hover_i].y;
+                let sample = &self.samples[sample_idx];
+                let hx = pt.x;
+                let hy = pt.y;
 
                 let vline = Path::line(Point::new(hx, pad_top), Point::new(hx, pad_top + plot_h));
                 frame.stroke(

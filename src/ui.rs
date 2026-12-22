@@ -1,9 +1,12 @@
 use crate::agent::runtime::{AgentCommand, AgentEvent};
+use crate::alerts::AlertSettings;
 use crate::correlator::{correlate_topology, CorrelatedTopology};
 use crate::model::{
-    format_bytes, format_rate_bps, format_uptime, BackendCommand, BackendEvent, ConnectionState,
-    ContainerServiceInfo, DockerSnapshot, LogEntry, MetricsHistory, PortBindingInfo,
-    PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo, MAX_LOG_LINES,
+    format_bytes, format_rate_bps, format_uptime, AlertChannelKind, BackendCommand, BackendEvent,
+    ConnectionState, ContainerServiceInfo, DockerSnapshot, HealthLevel, HistoryRange,
+    HostMetricsSample, LogEntry, MetricsHistory, NodeHealthReport, PortBindingInfo,
+    PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo, TimelineEvent,
+    MAX_HISTORY_POINTS, MAX_LOG_LINES,
 };
 use crate::ssh_manage::{
     analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionRequest,
@@ -12,6 +15,10 @@ use crate::ssh_worker::start_backend_stream;
 use crate::theme::{with_alpha, GlassPalette, UiPreferences};
 use crate::tray::{init_main_thread_tray, MainThreadTrayGuard, ICON_64_RGBA};
 use crate::ui_agent::{view_agent_panel, AgentPanelState, ChatItem};
+use crate::ui_alerts::{
+    health_color, view_alert_settings_dialog, view_health_banner, view_timeline_section,
+    AlertSettingsModalState,
+};
 use crate::ui_chart::{ChartKind, LiquidGlassBackdrop, MetricAreaChart};
 use iced::widget::{
     button, canvas, column, container, mouse_area, progress_bar, row, rule, scrollable, slider,
@@ -52,9 +59,15 @@ pub struct NodeViewState {
     pub connection: ConnectionState,
     pub sys_info: SystemInfo,
     pub history: MetricsHistory,
+    /// Contiguous live samples (<= 30m) used for fast chart rendering.
+    pub live_samples: Vec<HostMetricsSample>,
+    /// Persisted history loaded for `Hours24` / `Days7` views.
+    pub range_samples: Vec<HostMetricsSample>,
+    pub range_loaded: HistoryRange,
     pub raw_sockets: Vec<RawHostListeningSocket>,
     pub docker: DockerSnapshot,
     pub topology: CorrelatedTopology,
+    pub health: NodeHealthReport,
 }
 
 impl NodeViewState {
@@ -64,9 +77,39 @@ impl NodeViewState {
             connection: ConnectionState::Connecting,
             sys_info: SystemInfo::default(),
             history: MetricsHistory::default(),
+            live_samples: Vec::new(),
+            range_samples: Vec::new(),
+            range_loaded: HistoryRange::Min30,
             raw_sockets: Vec::new(),
             docker: DockerSnapshot::default(),
             topology: CorrelatedTopology::default(),
+            health: NodeHealthReport::default(),
+        }
+    }
+
+    fn push_live_sample(&mut self, sample: HostMetricsSample) {
+        self.history.push(sample.clone());
+        if self.live_samples.len() >= MAX_HISTORY_POINTS {
+            self.live_samples.remove(0);
+        }
+        self.live_samples.push(sample);
+    }
+
+    fn chart_samples_for(&self, range: HistoryRange) -> &[HostMetricsSample] {
+        match range {
+            HistoryRange::Min5 => {
+                let len = self.live_samples.len();
+                let start = len.saturating_sub(150);
+                &self.live_samples[start..]
+            }
+            HistoryRange::Min30 => &self.live_samples,
+            HistoryRange::Hours24 | HistoryRange::Days7 => {
+                if self.range_loaded == range && !self.range_samples.is_empty() {
+                    &self.range_samples
+                } else {
+                    &self.live_samples
+                }
+            }
         }
     }
 
@@ -134,6 +177,7 @@ pub enum ActiveOverlay {
         plan: Result<DeletionPlan, String>,
         is_deleting: bool,
     },
+    AlertSettings(AlertSettingsModalState),
 }
 
 #[derive(Debug, Clone)]
@@ -262,11 +306,28 @@ pub enum Message {
     AgentProxyChanged(String),
     AgentSaveSettings,
     AgentTestConnection,
+    // Health, history range & alerts
+    SelectHistoryRange(HistoryRange),
+    OpenAlertSettingsModal,
+    AlertToggleDesktop,
+    AlertToggleWarning,
+    AlertCooldownChanged(String),
+    AlertDiskWarnChanged(String),
+    AlertDiskCritChanged(String),
+    AlertMemWarnChanged(String),
+    AlertOfflineGraceChanged(String),
+    AlertWeComChanged(String),
+    AlertDingTalkUrlChanged(String),
+    AlertDingTalkSecretChanged(String),
+    AlertFeishuUrlChanged(String),
+    AlertFeishuSecretChanged(String),
+    AlertSaveSettings,
+    AlertTestChannel(AlertChannelKind),
 }
 
 pub struct MonitorApp {
     pub prefs: UiPreferences,
-    _native_tray: MainThreadTrayGuard,
+    native_tray: MainThreadTrayGuard,
     main_window: Option<window::Id>,
     window_size: Size,
     cmd_tx: Option<UnboundedSender<BackendCommand>>,
@@ -274,6 +335,9 @@ pub struct MonitorApp {
     nodes: HashMap<String, NodeViewState>,
     selected_alias: Option<String>,
     active_tab: WorkspaceTab,
+    history_range: HistoryRange,
+    timeline_events: Vec<TimelineEvent>,
+    alert_settings: AlertSettings,
     search_query: String,
     log_drawer: Option<ActiveLogDrawer>,
     overlay: Option<ActiveOverlay>,
@@ -300,7 +364,7 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
 
     let app = MonitorApp {
         prefs,
-        _native_tray: native_tray,
+        native_tray,
         main_window: Some(win_id),
         window_size: Size::new(1440.0, 900.0),
         cmd_tx: None,
@@ -308,6 +372,9 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         nodes: HashMap::new(),
         selected_alias: None,
         active_tab: WorkspaceTab::Overview,
+        history_range: HistoryRange::Min30,
+        timeline_events: Vec::new(),
+        alert_settings: AlertSettings::default(),
         search_query: String::new(),
         log_drawer: None,
         overlay: None,
@@ -420,6 +487,17 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
         }
         Message::SelectServer(alias) => {
+            if matches!(
+                state.history_range,
+                HistoryRange::Hours24 | HistoryRange::Days7
+            ) {
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::RequestNodeHistory {
+                        alias: alias.clone(),
+                        range: state.history_range,
+                    });
+                }
+            }
             state.selected_alias = Some(alias);
             Task::none()
         }
@@ -767,7 +845,152 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             send_agent(state, AgentCommand::TestConnection);
             Task::none()
         }
+        Message::SelectHistoryRange(range) => {
+            state.history_range = range;
+            if matches!(range, HistoryRange::Hours24 | HistoryRange::Days7) {
+                if let (Some(ref alias), Some(ref tx)) = (&state.selected_alias, &state.cmd_tx) {
+                    let _ = tx.send(BackendCommand::RequestNodeHistory {
+                        alias: alias.clone(),
+                        range,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::OpenAlertSettingsModal => {
+            release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
+            state.overlay = Some(ActiveOverlay::AlertSettings(
+                AlertSettingsModalState::from_settings(&state.alert_settings),
+            ));
+            Task::none()
+        }
+        Message::AlertToggleDesktop => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.desktop_enabled = !f.desktop_enabled;
+            }
+            Task::none()
+        }
+        Message::AlertToggleWarning => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.notify_warning = !f.notify_warning;
+            }
+            Task::none()
+        }
+        Message::AlertCooldownChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.cooldown_mins = v.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+            }
+            Task::none()
+        }
+        Message::AlertDiskWarnChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.disk_warn_pct = v.chars().filter(|c| c.is_ascii_digit()).take(2).collect();
+            }
+            Task::none()
+        }
+        Message::AlertDiskCritChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.disk_crit_pct = v.chars().filter(|c| c.is_ascii_digit()).take(2).collect();
+            }
+            Task::none()
+        }
+        Message::AlertMemWarnChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.mem_avail_warn_pct = v.chars().filter(|c| c.is_ascii_digit()).take(2).collect();
+            }
+            Task::none()
+        }
+        Message::AlertOfflineGraceChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.offline_grace_secs = v.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
+            }
+            Task::none()
+        }
+        Message::AlertWeComChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.wecom_webhook = v;
+            }
+            Task::none()
+        }
+        Message::AlertDingTalkUrlChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.dingtalk_webhook = v;
+            }
+            Task::none()
+        }
+        Message::AlertDingTalkSecretChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.dingtalk_secret = v;
+            }
+            Task::none()
+        }
+        Message::AlertFeishuUrlChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.feishu_webhook = v;
+            }
+            Task::none()
+        }
+        Message::AlertFeishuSecretChanged(v) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.feishu_secret = v;
+            }
+            Task::none()
+        }
+        Message::AlertSaveSettings => {
+            if let Some(ActiveOverlay::AlertSettings(ref f)) = state.overlay {
+                let new_cfg = f.to_settings(&state.alert_settings);
+                state.alert_settings = new_cfg.clone();
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::UpdateAlertSettings(new_cfg));
+                }
+                state.overlay = None;
+                state.toast = Some(ToastBanner {
+                    is_error: false,
+                    message: "告警与推送设置已保存并立即生效".to_string(),
+                });
+            }
+            Task::none()
+        }
+        Message::AlertTestChannel(channel) => {
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                let draft = f.to_settings(&state.alert_settings);
+                f.test_feedback = Some((true, format!("正在发送 {} 测试消息...", channel.label())));
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::TestAlertChannel {
+                        channel,
+                        settings: draft,
+                    });
+                }
+            }
+            Task::none()
+        }
     }
+}
+
+fn sync_native_tray(state: &MonitorApp) {
+    let total = state.server_order.len();
+    let online = state
+        .nodes
+        .values()
+        .filter(|n| n.connection.is_online())
+        .count();
+    let mut worst = HealthLevel::Healthy;
+    let mut abnormal = 0usize;
+    let mut lines: Vec<String> = Vec::new();
+    for alias in &state.server_order {
+        if let Some(n) = state.nodes.get(alias) {
+            if n.health.level > worst {
+                worst = n.health.level;
+            }
+            if n.health.level != HealthLevel::Healthy {
+                abnormal += 1;
+                lines.push(format!("{} {}: {}", n.health.level.emoji(), alias, n.health.headline));
+            }
+        }
+    }
+    state
+        .native_tray
+        .update_health_summary(online, total, worst, abnormal, &lines);
 }
 
 fn send_agent(state: &MonitorApp, cmd: AgentCommand) {
@@ -873,6 +1096,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                     state.selected_alias = Some(alias);
                 }
             }
+            sync_native_tray(state);
             Task::none()
         }
         BackendEvent::NodeHostUpdated {
@@ -883,7 +1107,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
         } => {
             if let Some(node) = state.nodes.get_mut(&alias) {
                 node.sys_info = sys_info;
-                node.history.push(metrics);
+                node.push_live_sample(metrics);
                 node.raw_sockets = raw_sockets;
                 node.recompute_topology();
             }
@@ -893,6 +1117,59 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             if let Some(node) = state.nodes.get_mut(&alias) {
                 node.docker = docker;
                 node.recompute_topology();
+            }
+            Task::none()
+        }
+        BackendEvent::NodeHealthUpdated { alias, health } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.health = health;
+            }
+            sync_native_tray(state);
+            Task::none()
+        }
+        BackendEvent::NodeHistoryLoaded {
+            alias,
+            range,
+            samples,
+        } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                match range {
+                    HistoryRange::Min5 | HistoryRange::Min30 => {
+                        if node.live_samples.is_empty() && !samples.is_empty() {
+                            for s in samples {
+                                node.push_live_sample(s);
+                            }
+                        }
+                    }
+                    HistoryRange::Hours24 | HistoryRange::Days7 => {
+                        node.range_loaded = range;
+                        node.range_samples = samples;
+                    }
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::TimelineEventsUpdated(events) => {
+            state.timeline_events = events;
+            Task::none()
+        }
+        BackendEvent::AlertSettingsLoaded(cfg) => {
+            state.alert_settings = cfg;
+            Task::none()
+        }
+        BackendEvent::AlertTestResult {
+            channel,
+            ok,
+            message,
+        } => {
+            let text = format!("{}: {}", channel, message);
+            if let Some(ActiveOverlay::AlertSettings(ref mut f)) = state.overlay {
+                f.test_feedback = Some((ok, text.clone()));
+            } else {
+                state.toast = Some(ToastBanner {
+                    is_error: !ok,
+                    message: text,
+                });
             }
             Task::none()
         }
@@ -1301,7 +1578,10 @@ fn view_sidebar_node_card<'a>(
     let is_connecting = matches!(node.connection, ConnectionState::Connecting);
 
     let (dot_color, status_text) = match &node.connection {
-        ConnectionState::Online { rtt_ms, .. } => (pal.success, format!("{}ms", rtt_ms)),
+        ConnectionState::Online { rtt_ms, .. } => (
+            health_color(node.health.level, pal),
+            format!("{}ms", rtt_ms),
+        ),
         ConnectionState::Connecting => (pal.warning, "连接中".to_string()),
         ConnectionState::MissingKey { .. } => (pal.destructive, "缺密钥".to_string()),
         ConnectionState::HostKeyChanged { .. } => (pal.destructive, "指纹变更".to_string()),
@@ -1381,6 +1661,17 @@ fn view_sidebar_node_card<'a>(
     if let Some(ref note) = node.config.comment_note {
         let short_note: String = note.chars().take(28).collect();
         card_col = card_col.push(text(short_note).size(10.5).color(pal.fg_muted));
+    }
+
+    if is_online && node.health.level != HealthLevel::Healthy {
+        let hc = health_color(node.health.level, pal);
+        let short_h: String = node.health.headline.chars().take(28).collect();
+        card_col = card_col.push(
+            text(format!("{} {}", node.health.level.emoji(), short_h))
+                .size(10.5)
+                .color(hc)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
 
     if is_online {
@@ -1570,7 +1861,14 @@ fn view_main_workspace(
         view_offline_diagnostic(node, pal)
     } else {
         match state.active_tab {
-            WorkspaceTab::Overview => view_overview_tab(node, &state.search_query, layout, pal),
+            WorkspaceTab::Overview => view_overview_tab(
+                node,
+                state.history_range,
+                &state.timeline_events,
+                &state.search_query,
+                layout,
+                pal,
+            ),
             WorkspaceTab::Containers => {
                 view_containers_only_tab(node, &state.search_query, layout, pal)
             }
@@ -1608,9 +1906,37 @@ fn view_floating_header_bar(
         "🌙 暗色模式"
     };
 
+    let abnormal_count = state
+        .nodes
+        .values()
+        .filter(|n| n.health.level != HealthLevel::Healthy)
+        .count();
+    let has_critical = state
+        .nodes
+        .values()
+        .any(|n| n.health.level == HealthLevel::Critical);
+    let alert_btn_label = if abnormal_count > 0 {
+        format!("🔔 告警 ({})", abnormal_count)
+    } else {
+        "🔔 告警".to_string()
+    };
+    let alert_btn_color = if has_critical {
+        pal.destructive
+    } else if abnormal_count > 0 {
+        pal.warning
+    } else {
+        pal.fg_secondary
+    };
+
     let mut right_controls = Row::new()
         .spacing(6)
         .align_y(Alignment::Center)
+        .push(ghost_border_button(
+            alert_btn_label,
+            Message::OpenAlertSettingsModal,
+            alert_btn_color,
+            pal,
+        ))
         .push(ghost_border_button(
             if state.agent.open { "✦ 收起助手" } else { "✦ 运维助手" },
             Message::ToggleAgentPanel,
@@ -2010,23 +2336,84 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
 
 fn view_overview_tab<'a>(
     node: &'a NodeViewState,
+    range: HistoryRange,
+    timeline_events: &'a [TimelineEvent],
     query: &'a str,
     layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    let hw_grid = view_hardware_four_grid(node, layout, pal);
+    let health_banner = view_health_banner(&node.health, pal);
+    let range_bar = view_history_range_bar(range, node.chart_samples_for(range).len(), pal);
+    let hw_grid = view_hardware_four_grid(node, range, layout, pal);
     let disks_bar = view_disks_strip(node, layout, pal);
-    let gpu_sec = view_gpu_section(node, layout, pal);
+    let gpu_sec = view_gpu_section(node, range, layout, pal);
     let services_sec = view_containers_section(node, query, layout, pal);
+    let timeline_sec = view_timeline_section(&node.config.alias, timeline_events, pal);
     let ports_sec = view_ports_section(node, query, Some(18), layout, pal);
 
     scrollable(
-        column![hw_grid, disks_bar, gpu_sec, services_sec, ports_sec]
-            .spacing(12)
-            .padding(Padding::from([2, 4]))
-            .width(Length::Fill),
+        column![
+            health_banner,
+            range_bar,
+            hw_grid,
+            disks_bar,
+            gpu_sec,
+            services_sec,
+            timeline_sec,
+            ports_sec
+        ]
+        .spacing(12)
+        .padding(Padding::from([2, 4]))
+        .width(Length::Fill),
     )
     .height(Length::Fill)
+    .into()
+}
+
+fn view_history_range_bar<'a>(
+    active: HistoryRange,
+    point_count: usize,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
+    let pill = |r: HistoryRange| {
+        segmented_pill_item(
+            r.label(),
+            active == r,
+            Message::SelectHistoryRange(r),
+            pal,
+        )
+    };
+    let track = container(
+        row![
+            pill(HistoryRange::Min5),
+            pill(HistoryRange::Min30),
+            pill(HistoryRange::Hours24),
+            pill(HistoryRange::Days7),
+        ]
+        .spacing(3),
+    )
+    .padding(2)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.subtle_row_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        ..Default::default()
+    });
+
+    row![
+        text("曲线范围").size(12).color(pal.fg_secondary),
+        track,
+        space::horizontal(),
+        text(format!("{} 个数据点 · 断线留空", point_count))
+            .size(11)
+            .color(pal.fg_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
     .into()
 }
 
@@ -2064,10 +2451,13 @@ fn view_ports_only_tab<'a>(
 
 fn view_hardware_four_grid(
     node: &NodeViewState,
+    range: HistoryRange,
     layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'_, Message> {
     let latest = node.history.latest();
+    let samples = node.chart_samples_for(range);
+    let gap_secs = range.gap_threshold_secs();
 
     let (cpu_val, cpu_sub) = if let Some(s) = latest {
         let cores_preview = if s.cpu_per_core_pct.is_empty() {
@@ -2155,9 +2545,9 @@ fn view_hardware_four_grid(
                 format_rate_bps(s.disk_write_bps)
             ),
             format!(
-                "环形缓冲 {} 点 (近 {:.0} 分钟实时趋势)",
-                node.history.samples.len(),
-                node.history.samples.len() as f32 * 2.0 / 60.0
+                "时间窗口：{} · 共 {} 个数据点",
+                range.label(),
+                samples.len()
             ),
         )
     } else {
@@ -2169,8 +2559,9 @@ fn view_hardware_four_grid(
         cpu_val,
         cpu_sub,
         pal.data_1,
-        &node.history.samples,
+        samples,
         ChartKind::Cpu,
+        gap_secs,
         layout.stack_card_header,
         pal,
     );
@@ -2179,8 +2570,9 @@ fn view_hardware_four_grid(
         mem_val,
         mem_sub,
         pal.data_5,
-        &node.history.samples,
+        samples,
         ChartKind::Memory,
+        gap_secs,
         layout.stack_card_header,
         pal,
     );
@@ -2189,8 +2581,9 @@ fn view_hardware_four_grid(
         net_val,
         net_sub,
         pal.data_3,
-        &node.history.samples,
+        samples,
         ChartKind::Network,
+        gap_secs,
         layout.stack_card_header,
         pal,
     );
@@ -2199,8 +2592,9 @@ fn view_hardware_four_grid(
         disk_val,
         disk_sub,
         pal.data_4,
-        &node.history.samples,
+        samples,
         ChartKind::DiskIo,
+        gap_secs,
         layout.stack_card_header,
         pal,
     );
@@ -2226,14 +2620,16 @@ fn chart_card<'a>(
     big_value: String,
     subtitle: String,
     accent: Color,
-    samples: &'a VecDeque<crate::model::HostMetricsSample>,
+    samples: &'a [HostMetricsSample],
     kind: ChartKind,
+    gap_threshold_secs: i64,
     stack_header: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let chart = canvas(MetricAreaChart {
         samples,
         kind,
+        gap_threshold_secs,
         ui_font: UI_FONT,
         palette: pal,
     })
@@ -2376,6 +2772,7 @@ fn view_disks_strip(
 
 fn view_gpu_section(
     node: &NodeViewState,
+    range: HistoryRange,
     layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'_, Message> {
@@ -2448,8 +2845,9 @@ fn view_gpu_section(
             big,
             parts.join(" · "),
             pal.data_2,
-            &node.history.samples,
+            &node.live_samples,
             ChartKind::Gpu(pos),
+            range.gap_threshold_secs(),
             layout.stack_card_header,
             pal,
         ));
@@ -3196,6 +3594,7 @@ fn view_overlay_layer<'a>(
             plan,
             is_deleting,
         } => view_delete_confirm_dialog(alias, plan, *is_deleting, pal),
+        ActiveOverlay::AlertSettings(form) => view_alert_settings_dialog(form, pal),
     };
 
     let trap_clicks = mouse_area(dialog_card).on_press(Message::NoOp);
@@ -3772,7 +4171,7 @@ fn mini_bar<'a>(pct: f32, color: Color, pal: GlassPalette) -> Element<'a, Messag
         .into()
 }
 
-fn glass_divider<'a>(pal: GlassPalette) -> Element<'a, Message> {
+pub(crate) fn glass_divider<'a>(pal: GlassPalette) -> Element<'a, Message> {
     rule::horizontal(1)
         .style(move |_t| rule::Style {
             color: pal.border,
@@ -3796,7 +4195,7 @@ pub(crate) fn glass_card_style(pal: GlassPalette) -> container::Style {
     }
 }
 
-fn modal_dialog_style(pal: GlassPalette) -> container::Style {
+pub(crate) fn modal_dialog_style(pal: GlassPalette) -> container::Style {
     container::Style {
         background: Some(Background::Color(pal.popover_bg)),
         border: Border {

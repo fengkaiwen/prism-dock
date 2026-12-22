@@ -1,4 +1,5 @@
 use crate::ssh_manage::ProvisionRequest;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -230,6 +231,8 @@ pub struct GpuProcess {
 
 #[derive(Debug, Clone, Default)]
 pub struct HostMetricsSample {
+    /// Unix timestamp in seconds when this sample was collected.
+    pub timestamp_secs: i64,
     pub time_label: String,
     pub cpu_total_pct: f32,
     pub cpu_per_core_pct: Vec<f32>,
@@ -250,6 +253,18 @@ pub struct HostMetricsSample {
     pub disks: Vec<DiskMountInfo>,
     pub gpus: Vec<GpuSample>,
     pub gpu_processes: Vec<GpuProcess>,
+    /// Cumulative `/proc/vmstat oom_kill` counter.
+    pub oom_kill_count: Option<u64>,
+    /// New OOM kills observed since the previous frame.
+    pub oom_kill_delta: u64,
+    /// Highest inode usage `(mount_point, used_pct)` across physical mounts (`df -Pi`).
+    pub max_inode_pct: Option<(String, f32)>,
+    /// Failed systemd unit names (refreshed ~every 30s).
+    pub failed_units: Vec<String>,
+    /// Whether `/var/run/reboot-required` exists (refreshed ~every 30s).
+    pub reboot_required: bool,
+    /// Failed SSH authentication attempts in the last 10 minutes (refreshed ~every 30s).
+    pub ssh_failed_logins_10m: Option<u32>,
 }
 
 impl HostMetricsSample {
@@ -392,6 +407,16 @@ pub struct ContainerServiceInfo {
     pub blk_read_bytes: u64,
     pub blk_write_bytes: u64,
     pub ports: Vec<PortBindingInfo>,
+    /// Container restart count from Docker inspect.
+    pub restart_count: u32,
+    /// Last exit code from Docker inspect (`State.ExitCode`).
+    pub exit_code: Option<i64>,
+    /// Whether Docker flagged `State.OOMKilled = true`.
+    pub oom_killed: bool,
+    /// Unix timestamp (secs) when container last finished (`State.FinishedAt`).
+    pub finished_at: Option<i64>,
+    /// Restart policy name (`no`, `always`, `unless-stopped`, `on-failure`).
+    pub restart_policy: Option<String>,
 }
 
 impl ContainerServiceInfo {
@@ -426,6 +451,125 @@ pub struct LogEntry {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum HealthLevel {
+    #[default]
+    Healthy,
+    Warning,
+    Critical,
+}
+
+impl HealthLevel {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            HealthLevel::Healthy => "正常",
+            HealthLevel::Warning => "预警",
+            HealthLevel::Critical => "异常",
+        }
+    }
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            HealthLevel::Healthy => "🟢",
+            HealthLevel::Warning => "🟡",
+            HealthLevel::Critical => "🔴",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthIssue {
+    /// Stable deduplication key (e.g. `disk:/`, `compose:deploy`, `offline`, `oom`).
+    pub code: String,
+    pub level: HealthLevel,
+    pub title: String,
+    pub detail: String,
+    /// Optional container/compose/service/mount target for downstream one-click fix (P4).
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeHealthReport {
+    pub level: HealthLevel,
+    pub headline: String,
+    pub issues: Vec<HealthIssue>,
+    /// Estimated days until root disk reaches 100%, if steadily growing.
+    pub disk_days_to_full: Option<f32>,
+}
+
+impl Default for NodeHealthReport {
+    fn default() -> Self {
+        Self {
+            level: HealthLevel::Healthy,
+            headline: "正在采集状态...".to_string(),
+            issues: Vec::new(),
+            disk_days_to_full: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryRange {
+    Min5,
+    #[default]
+    Min30,
+    Hours24,
+    Days7,
+}
+
+impl HistoryRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryRange::Min5 => "5 分钟",
+            HistoryRange::Min30 => "30 分钟",
+            HistoryRange::Hours24 => "24 小时",
+            HistoryRange::Days7 => "7 天",
+        }
+    }
+
+    /// Expected gap threshold (seconds) above which charts draw a visible disconnect gap.
+    pub fn gap_threshold_secs(self) -> i64 {
+        match self {
+            HistoryRange::Min5 | HistoryRange::Min30 => 15,
+            HistoryRange::Hours24 => 300,
+            HistoryRange::Days7 => 2400,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub id: u64,
+    pub ts: i64,
+    pub alias: String,
+    pub level: HealthLevel,
+    /// `alert_open`, `alert_resolved`, `online`, `offline`, `container`.
+    pub kind: String,
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertChannelKind {
+    Desktop,
+    WeCom,
+    DingTalk,
+    Feishu,
+}
+
+impl AlertChannelKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlertChannelKind::Desktop => "系统桌面通知",
+            AlertChannelKind::WeCom => "企业微信机器人",
+            AlertChannelKind::DingTalk => "钉钉机器人",
+            AlertChannelKind::Feishu => "飞书机器人",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ReloadSshConfig,
@@ -449,6 +593,15 @@ pub enum BackendCommand {
     DeleteServer {
         alias: String,
     },
+    UpdateAlertSettings(crate::alerts::AlertSettings),
+    TestAlertChannel {
+        channel: AlertChannelKind,
+        settings: crate::alerts::AlertSettings,
+    },
+    RequestNodeHistory {
+        alias: String,
+        range: HistoryRange,
+    },
     Shutdown,
     Agent(crate::agent::runtime::AgentCommand),
 }
@@ -470,6 +623,22 @@ pub enum BackendEvent {
     NodeDockerUpdated {
         alias: String,
         docker: DockerSnapshot,
+    },
+    NodeHealthUpdated {
+        alias: String,
+        health: NodeHealthReport,
+    },
+    NodeHistoryLoaded {
+        alias: String,
+        range: HistoryRange,
+        samples: Vec<HostMetricsSample>,
+    },
+    TimelineEventsUpdated(Vec<TimelineEvent>),
+    AlertSettingsLoaded(crate::alerts::AlertSettings),
+    AlertTestResult {
+        channel: String,
+        ok: bool,
+        message: String,
     },
     ContainerLogBatch {
         alias: String,

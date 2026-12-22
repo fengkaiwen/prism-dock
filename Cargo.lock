@@ -4330,10 +4330,12 @@ dependencies = [
 name = "prism-dock"
 version = "0.1.1"
 dependencies = [
+ "base64",
  "bollard",
  "chrono",
  "dirs",
  "futures",
+ "hmac",
  "iced",
  "keyring",
  "ksni",
@@ -4344,12 +4346,14 @@ dependencies = [
  "russh",
  "serde",
  "serde_json",
+ "sha2",
  "ssh2-config",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "url",
  "winresource",
 ]
 
