@@ -1,0 +1,48 @@
+[package]
+name = "prism-core"
+version = "0.2.0"
+edition = "2021"
+authors = ["fengkaiwen"]
+description = "PrismDock core engine — Agentless SSH, Docker socket tunnel, GPU/host telemetry, health/alerts, relay & AI ops agent."
+license = "MIT"
+
+[dependencies]
+base64 = "0.23.1"
+bollard = "0.22.0"
+chrono = "0.4.45"
+dirs = "7.0.0"
+futures = "0.3.34"
+hmac = "0.13.0"
+keyring = "4.2.0"
+rand = "0.10.4"
+regex = "1.13.2"
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+    "json",
+    "charset",
+] }
+russh = { version = "0.66.1", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ssh2-config = "0.10.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+url = "2.5.9"
