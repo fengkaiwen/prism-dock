@@ -372,11 +372,18 @@ impl AlertManager {
     }
 }
 
-/// Dispatches an alert to desktop notification + all configured webhooks (non-blocking errors logged).
-pub async fn dispatch_notification(settings: &AlertSettings, notif: &AlertNotification) {
+/// Dispatches an alert to desktop notification + configured webhooks (when `send_webhooks` is true).
+pub async fn dispatch_notification(
+    settings: &AlertSettings,
+    notif: &AlertNotification,
+    send_webhooks: bool,
+) {
     if settings.desktop_enabled {
         send_desktop_notification(&notif.title, &notif.body, notif.level == HealthLevel::Critical)
             .await;
+    }
+    if !send_webhooks {
+        return;
     }
 
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -540,7 +547,68 @@ async fn send_wecom(
     Ok(())
 }
 
-/// Computes DingTalk signed URL (`&timestamp=...&sign=...`) when a secret is provided.
+/// Sends a customer one-click help packet to all configured vendor help webhooks
+/// (WeCom / DingTalk / Feishu). Returns `(sent_channel_names, failed_channel_messages)`.
+pub async fn send_help_webhooks(
+    profile: &crate::vendor::VendorProfile,
+    title: &str,
+    alias: &str,
+    body: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut sent = Vec::new();
+    let mut failed = Vec::new();
+    let client = match build_webhook_client() {
+        Ok(c) => c,
+        Err(e) => {
+            failed.push(e);
+            return (sent, failed);
+        }
+    };
+    let notif = AlertNotification {
+        alias: alias.to_string(),
+        level: HealthLevel::Critical,
+        is_recovery: false,
+        title: title.to_string(),
+        body: body.to_string(),
+    };
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    if !profile.help_wecom_webhook.trim().is_empty() {
+        match send_wecom(&client, profile.help_wecom_webhook.trim(), &notif, &now_str).await {
+            Ok(()) => sent.push("企业微信".into()),
+            Err(e) => failed.push(format!("企业微信: {}", e)),
+        }
+    }
+    if !profile.help_dingtalk_webhook.trim().is_empty() {
+        match send_dingtalk(
+            &client,
+            profile.help_dingtalk_webhook.trim(),
+            profile.help_dingtalk_secret.trim(),
+            &notif,
+            &now_str,
+        )
+        .await
+        {
+            Ok(()) => sent.push("钉钉".into()),
+            Err(e) => failed.push(format!("钉钉: {}", e)),
+        }
+    }
+    if !profile.help_feishu_webhook.trim().is_empty() {
+        match send_feishu(
+            &client,
+            profile.help_feishu_webhook.trim(),
+            profile.help_feishu_secret.trim(),
+            &notif,
+            &now_str,
+        )
+        .await
+        {
+            Ok(()) => sent.push("飞书".into()),
+            Err(e) => failed.push(format!("飞书: {}", e)),
+        }
+    }
+    (sent, failed)
+}
 pub fn sign_dingtalk_url(base_url: &str, secret: &str, timestamp_ms: i64) -> Result<String, String> {
     let mut parsed =
         url::Url::parse(base_url).map_err(|e| format!("钉钉 Webhook 地址无效: {}", e))?;

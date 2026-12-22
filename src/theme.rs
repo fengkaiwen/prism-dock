@@ -18,6 +18,9 @@ pub struct UiPreferences {
     /// Range 0.42 ..= 0.98 (controls Liquid Glass frosting opacity over Wayland transparent window)
     #[serde(default = "default_glass_alpha")]
     pub glass_alpha: f32,
+    /// In Customer Mode, hide the AI Ops Assistant button by default unless opted in or configured.
+    #[serde(default)]
+    pub show_agent_in_customer_mode: bool,
 }
 
 impl Default for UiPreferences {
@@ -25,6 +28,7 @@ impl Default for UiPreferences {
         Self {
             is_light: true,
             glass_alpha: default_glass_alpha(),
+            show_agent_in_customer_mode: false,
         }
     }
 }

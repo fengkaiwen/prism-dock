@@ -656,6 +656,8 @@ pub enum BackendCommand {
         relay_jump_alias: String,
         socket_path: String,
     },
+    ExecuteQuickFix(crate::quick_fix::QuickFixPlan),
+    SendHelpRequest(crate::quick_fix::HelpRequestInput),
     Shutdown,
     Agent(crate::agent::runtime::AgentCommand),
 }
@@ -711,6 +713,8 @@ pub enum BackendEvent {
     RemoteAssistAuditLoaded(crate::remote_assist::RemoteAssistAuditView),
     RelayTunnelStatusChanged(crate::relay::RelayTunnelStatus),
     OnlineRelayCustomersLoaded(Result<Vec<crate::relay::OnlineRelayCustomer>, String>),
+    QuickFixFinished(crate::quick_fix::QuickFixResult),
+    HelpRequestFinished(crate::quick_fix::HelpSendResult),
     ContainerLogBatch {
         alias: String,
         container_id: String,

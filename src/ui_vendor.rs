@@ -41,6 +41,11 @@ pub struct VendorCenterModalState {
     pub op_relay_user: String,
     pub op_relay_privkey_pem: Option<String>,
     pub op_relay_pubkey_preview: String,
+    pub op_help_wecom: String,
+    pub op_help_dingtalk_url: String,
+    pub op_help_dingtalk_secret: String,
+    pub op_help_feishu_url: String,
+    pub op_help_feishu_secret: String,
     pub op_low_freq: bool,
     // Customer directory editor
     pub cust_id: String,
@@ -91,6 +96,11 @@ impl VendorCenterModalState {
             },
             op_relay_privkey_pem: op.profile.relay_private_key_pem,
             op_relay_pubkey_preview,
+            op_help_wecom: op.profile.help_wecom_webhook,
+            op_help_dingtalk_url: op.profile.help_dingtalk_webhook,
+            op_help_dingtalk_secret: op.profile.help_dingtalk_secret,
+            op_help_feishu_url: op.profile.help_feishu_webhook,
+            op_help_feishu_secret: op.profile.help_feishu_secret,
             op_low_freq: op.low_freq_polling_enabled,
             cust_id: String::new(),
             cust_name: String::new(),
@@ -127,6 +137,11 @@ impl VendorCenterModalState {
         if self.op_relay_privkey_pem.is_some() {
             base.profile.relay_private_key_pem = self.op_relay_privkey_pem.clone();
         }
+        base.profile.help_wecom_webhook = self.op_help_wecom.trim().to_string();
+        base.profile.help_dingtalk_webhook = self.op_help_dingtalk_url.trim().to_string();
+        base.profile.help_dingtalk_secret = self.op_help_dingtalk_secret.trim().to_string();
+        base.profile.help_feishu_webhook = self.op_help_feishu_url.trim().to_string();
+        base.profile.help_feishu_secret = self.op_help_feishu_secret.trim().to_string();
         base.support_private_key_path = self.op_privkey_path.trim().to_string();
         base.low_freq_polling_enabled = self.op_low_freq;
         base.profile.validate()?;
@@ -244,6 +259,7 @@ pub fn view_vendor_center_dialog<'a>(
     form: &'a VendorCenterModalState,
     vendor_state: &'a VendorRuntimeState,
     server_order: &'a [String],
+    show_agent_in_customer_mode: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let tabs = container(
@@ -281,7 +297,9 @@ pub fn view_vendor_center_dialog<'a>(
     });
 
     let tab_body: Element<'a, Message> = match form.tab {
-        VendorModalTab::CustomerBind => view_customer_bind_tab(form, vendor_state, pal),
+        VendorModalTab::CustomerBind => {
+            view_customer_bind_tab(form, vendor_state, show_agent_in_customer_mode, pal)
+        }
         VendorModalTab::OperatorSetup => view_operator_setup_tab(form, vendor_state, pal),
         VendorModalTab::Customers => view_customers_tab(form, vendor_state, server_order, pal),
     };
@@ -345,6 +363,7 @@ pub fn view_vendor_center_dialog<'a>(
 fn view_customer_bind_tab<'a>(
     form: &'a VendorCenterModalState,
     vendor_state: &'a VendorRuntimeState,
+    show_agent_in_customer_mode: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(11);
@@ -500,6 +519,49 @@ fn view_customer_bind_tab<'a>(
         }
     }
 
+    col = col.push(glass_divider(pal));
+    col = col.push(
+        container(
+            row![
+                column![
+                    text("高级选项：AI 运维助手").size(12.5).color(pal.fg),
+                    text("客户模式默认隐藏 AI 运维助手以保持界面简洁；如您有自己的大模型 API Key，可在此开启。")
+                        .size(11)
+                        .color(pal.fg_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                ghost_border_button(
+                    if show_agent_in_customer_mode {
+                        "✓ 已在客户模式显示"
+                    } else {
+                        "○ 客户模式默认隐藏"
+                    },
+                    Message::ToggleCustomerAgentVisibility,
+                    if show_agent_in_customer_mode {
+                        pal.success
+                    } else {
+                        pal.fg_secondary
+                    },
+                    pal,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 12])
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }),
+    );
+
     col.into()
 }
 
@@ -643,6 +705,93 @@ fn view_operator_setup_tab<'a>(
             .spacing(4),
         )
         .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }),
+    );
+
+    col = col.push(
+        container(
+            column![
+                text("客户「一键求助」接收群机器人（将随绑定码发给客户，客户点求助时直达您的运维群）")
+                    .size(12)
+                    .color(pal.primary),
+                labeled_field(
+                    "企业微信群机器人 Webhook",
+                    styled_text_input(
+                        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+                        &form.op_help_wecom,
+                        Message::OpHelpWeComChanged,
+                        false,
+                        pal,
+                    ),
+                    pal,
+                ),
+                row![
+                    labeled_field(
+                        "钉钉群机器人 Webhook",
+                        styled_text_input(
+                            "https://oapi.dingtalk.com/robot/send?access_token=...",
+                            &form.op_help_dingtalk_url,
+                            Message::OpHelpDingTalkUrlChanged,
+                            false,
+                            pal,
+                        ),
+                        pal,
+                    )
+                    .width(Length::FillPortion(3)),
+                    labeled_field(
+                        "钉钉加签密钥 (可选)",
+                        styled_text_input(
+                            "SEC...",
+                            &form.op_help_dingtalk_secret,
+                            Message::OpHelpDingTalkSecretChanged,
+                            true,
+                            pal,
+                        ),
+                        pal,
+                    )
+                    .width(Length::FillPortion(2)),
+                ]
+                .spacing(8),
+                row![
+                    labeled_field(
+                        "飞书群机器人 Webhook",
+                        styled_text_input(
+                            "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+                            &form.op_help_feishu_url,
+                            Message::OpHelpFeishuUrlChanged,
+                            false,
+                            pal,
+                        ),
+                        pal,
+                    )
+                    .width(Length::FillPortion(3)),
+                    labeled_field(
+                        "飞书签名密钥 (可选)",
+                        styled_text_input(
+                            "飞书机器人加签密钥",
+                            &form.op_help_feishu_secret,
+                            Message::OpHelpFeishuSecretChanged,
+                            true,
+                            pal,
+                        ),
+                        pal,
+                    )
+                    .width(Length::FillPortion(2)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(7),
+        )
+        .padding([10, 12])
         .width(Length::Fill)
         .style(move |_t| container::Style {
             background: Some(Background::Color(pal.subtle_row_bg)),

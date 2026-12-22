@@ -11,7 +11,11 @@ use crate::correlator::correlate_topology;
 use crate::health::{evaluate_node_health, HealthEvalInput};
 use crate::model::{
     BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, HealthLevel, HistoryRange,
-    NodeHealthReport, NodePollingMode, ServerConfig, SshHop, SshRoute,
+    NodeHealthReport, NodePollingMode, ServerConfig, SshHop, SshRoute, TimelineEvent,
+};
+use crate::quick_fix::{
+    build_help_summary, dispatch_help_packet, execute_quick_fix, fetch_problem_log_excerpt,
+    HelpContext, QuickFixResult,
 };
 use crate::relay::{
     list_online_relay_customers, register_relay_customer_in_ssh_config,
@@ -110,6 +114,12 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             Arc::new(RwLock::new(AlertSettings::load()));
         let vendor_state: SharedVendorState =
             Arc::new(RwLock::new(VendorRuntimeState::load_from_disk()));
+        let assist_statuses: Arc<RwLock<HashMap<String, AssistStatus>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let relay_status_cache: Arc<RwLock<RelayTunnelStatus>> =
+            Arc::new(RwLock::new(RelayTunnelStatus::Inactive));
+        let health_reports_cache: Arc<RwLock<HashMap<String, NodeHealthReport>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let (reeval_tx, reeval_rx) = watch::channel(0u64);
         let headless_verify = std::env::args().any(|a| a == "--verify-once");
 
@@ -121,6 +131,10 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             history.clone(),
             alert_settings.clone(),
             tray_stats.clone(),
+            vendor_state.clone(),
+            assist_statuses.clone(),
+            relay_status_cache.clone(),
+            health_reports_cache.clone(),
             reeval_rx,
             !headless_verify,
         ));
@@ -820,6 +834,172 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         }
                     }
                 }
+                BackendCommand::ExecuteQuickFix(plan) => {
+                    let alias = plan.alias.clone();
+                    let sess_opt = sessions.read().await.get(&alias).cloned();
+                    let vs = vendor_state.read().await.clone();
+                    let op_vendor = if vs.mode == AppMode::Operator {
+                        vs.operator
+                            .map(|o| (o.profile.vendor_id, o.profile.vendor_name))
+                    } else {
+                        None
+                    };
+                    let history_c = history.clone();
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let res = match sess_opt {
+                            Some(entry) => {
+                                execute_quick_fix(
+                                    entry.handle.as_ref(),
+                                    &plan,
+                                    op_vendor
+                                        .as_ref()
+                                        .map(|(id, name)| (id.as_str(), name.as_str())),
+                                )
+                                .await
+                            }
+                            None => QuickFixResult {
+                                alias: plan.alias.clone(),
+                                plan_title: plan.title.clone(),
+                                ok: false,
+                                is_read_only: plan.is_read_only,
+                                verified_summary: "服务器当前未在线，无法执行一键修复".into(),
+                                detail_output: String::new(),
+                                suggest_help: true,
+                                target_container: None,
+                            },
+                        };
+
+                        if !res.is_read_only {
+                            let now_ts = Local::now().timestamp();
+                            let recent = {
+                                let mut h = history_c.lock().await;
+                                let id = h.next_event_id();
+                                h.append_event(TimelineEvent {
+                                    id,
+                                    ts: now_ts,
+                                    alias: res.alias.clone(),
+                                    level: if res.ok {
+                                        HealthLevel::Healthy
+                                    } else {
+                                        HealthLevel::Warning
+                                    },
+                                    kind: "quick_fix".into(),
+                                    code: format!("quick_fix:{}", plan.id),
+                                    title: format!(
+                                        "一键修复：{}（{}）",
+                                        res.plan_title,
+                                        if res.ok { "已恢复" } else { "未完全恢复" }
+                                    ),
+                                    detail: res.verified_summary.clone(),
+                                    resolved: res.ok,
+                                });
+                                h.recent_events(now_ts - 86_400, 120)
+                            };
+                            let _ = tx.send(BackendEvent::TimelineEventsUpdated(recent)).await;
+                        }
+                        let _ = tx.send(BackendEvent::QuickFixFinished(res)).await;
+                    });
+                }
+                BackendCommand::SendHelpRequest(req) => {
+                    let alias = req.alias.clone();
+                    let sess_opt = sessions.read().await.get(&alias).cloned();
+                    let snap_opt = snapshots.read().await.get(&alias).cloned();
+                    let vs = vendor_state.read().await.clone();
+                    let assist_st = assist_statuses
+                        .read()
+                        .await
+                        .get(&alias)
+                        .cloned()
+                        .unwrap_or(AssistStatus::Unknown);
+                    let relay_st = relay_status_cache.read().await.clone();
+                    let health_rep = health_reports_cache
+                        .read()
+                        .await
+                        .get(&alias)
+                        .cloned()
+                        .unwrap_or_default();
+                    let history_c = history.clone();
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let now_ts = Local::now().timestamp();
+                        let recent_events = history_c
+                            .lock()
+                            .await
+                            .recent_events(now_ts - 86_400, 30);
+
+                        let docker_opt = snap_opt
+                            .as_ref()
+                            .filter(|s| s.docker.available)
+                            .map(|s| &s.docker);
+                        let fetched_log = match req.extra_log_excerpt {
+                            Some(ref s) if !s.trim().is_empty() => Some(s.clone()),
+                            _ => match sess_opt {
+                                Some(ref entry) => {
+                                    fetch_problem_log_excerpt(
+                                        entry.handle.as_ref(),
+                                        req.focus_container.as_deref(),
+                                        docker_opt,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            },
+                        };
+
+                        let conn_fallback = ConnectionState::Offline {
+                            detail: "当前未在线".into(),
+                        };
+                        let conn_ref = snap_opt
+                            .as_ref()
+                            .and_then(|s| s.connection.as_ref())
+                            .unwrap_or(&conn_fallback);
+                        let (title, body) = build_help_summary(&HelpContext {
+                            server: snap_opt.as_ref().and_then(|s| s.config.as_ref()),
+                            connection: conn_ref,
+                            health: &health_rep,
+                            latest: snap_opt.as_ref().and_then(|s| s.latest.as_ref()),
+                            docker: docker_opt,
+                            recent_events: &recent_events,
+                            binding: vs.customer_binding.as_ref(),
+                            assist_status: &assist_st,
+                            relay_status: &relay_st,
+                            log_excerpt: fetched_log.as_deref(),
+                            user_note: &req.user_note,
+                        });
+                        let res = dispatch_help_packet(
+                            &alias,
+                            vs.active_vendor_profile(),
+                            &title,
+                            &body,
+                        )
+                        .await;
+
+                        let recent = {
+                            let mut h = history_c.lock().await;
+                            let id = h.next_event_id();
+                            let detail = if !res.sent_channels.is_empty() {
+                                format!("已推送至：{}", res.sent_channels.join("、"))
+                            } else {
+                                "已生成脱敏求助诊断包".into()
+                            };
+                            h.append_event(TimelineEvent {
+                                id,
+                                ts: now_ts,
+                                alias: alias.clone(),
+                                level: HealthLevel::Warning,
+                                kind: "help_sent".into(),
+                                code: "help_request".into(),
+                                title: "已发起一键求助".into(),
+                                detail,
+                                resolved: false,
+                            });
+                            h.recent_events(now_ts - 86_400, 120)
+                        };
+                        let _ = tx.send(BackendEvent::TimelineEventsUpdated(recent)).await;
+                        let _ = tx.send(BackendEvent::HelpRequestFinished(res)).await;
+                    });
+                }
                 BackendCommand::Shutdown => {
                     if let Some(prev) = active_log_abort.take() {
                         prev.abort();
@@ -847,6 +1027,10 @@ async fn forward_and_snapshot(
     history: Arc<tokio::sync::Mutex<HistoryStore>>,
     alert_settings: Arc<RwLock<AlertSettings>>,
     tray_stats: SharedTrayStats,
+    vendor_state: SharedVendorState,
+    assist_statuses: Arc<RwLock<HashMap<String, AssistStatus>>>,
+    relay_status_cache: Arc<RwLock<RelayTunnelStatus>>,
+    health_reports_cache: Arc<RwLock<HashMap<String, NodeHealthReport>>>,
     mut reeval_rx: watch::Receiver<u64>,
     dispatch_alerts: bool,
 ) {
@@ -1006,6 +1190,15 @@ async fn forward_and_snapshot(
                             loaded_initial_history.remove(alias);
                             alert_mgr.remove_node(alias);
                         }
+                        BackendEvent::RemoteAssistStatusUpdated { alias, status } => {
+                            assist_statuses
+                                .write()
+                                .await
+                                .insert(alias.clone(), status.clone());
+                        }
+                        BackendEvent::RelayTunnelStatusChanged(st) => {
+                            *relay_status_cache.write().await = st.clone();
+                        }
                         _ => {}
                     }
                 }
@@ -1113,10 +1306,16 @@ async fn forward_and_snapshot(
             };
 
             if dispatch_alerts {
+                let vs_now = vendor_state.read().await;
+                // Operator Mode pushes all alerts to group webhooks; Customer Mode bound to a
+                // vendor only pushes on explicit Help to avoid duplicate group alerts.
+                let allow_webhooks =
+                    vs_now.mode == AppMode::Operator || vs_now.customer_binding.is_none();
+                drop(vs_now);
                 for notif in transition.notifications {
                     let settings_c = cfg.clone();
                     tokio::spawn(async move {
-                        dispatch_notification(&settings_c, &notif).await;
+                        dispatch_notification(&settings_c, &notif, allow_webhooks).await;
                     });
                 }
             }
@@ -1130,6 +1329,11 @@ async fn forward_and_snapshot(
                     }
                 }
             }
+
+            health_reports_cache
+                .write()
+                .await
+                .insert(alias.clone(), report.clone());
 
             let changed = last_health.get(&alias) != Some(&report);
             if changed {
