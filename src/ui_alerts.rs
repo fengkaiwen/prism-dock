@@ -1,7 +1,10 @@
 //! Health verdict banner, 24h event timeline ("昨晚发生了什么"), and Alert Settings modal.
 
 use crate::alerts::AlertSettings;
-use crate::model::{AlertChannelKind, HealthLevel, NodeHealthReport, TimelineEvent};
+use crate::model::{
+    AlertChannelKind, DockerSnapshot, HealthLevel, NodeHealthReport, TimelineEvent,
+};
+use crate::quick_fix::suggest_quick_fix_for_issue;
 use crate::theme::{with_alpha, GlassPalette};
 use crate::ui::{
     ghost_border_button, glass_card_style, glass_divider, labeled_field, modal_dialog_style,
@@ -86,7 +89,9 @@ pub fn health_color(level: HealthLevel, pal: GlassPalette) -> Color {
 
 /// Top-of-overview health verdict card: traffic light + one-sentence headline + active issues.
 pub fn view_health_banner<'a>(
+    alias: &'a str,
     health: &'a NodeHealthReport,
+    docker: Option<&'a DockerSnapshot>,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let accent = health_color(health.level, pal);
@@ -116,24 +121,33 @@ pub fn view_health_banner<'a>(
 
     let mut col = column![head_row].spacing(7);
 
-    if health.issues.len() > 1
-        || (health.issues.len() == 1 && !health.issues[0].detail.is_empty())
-    {
+    if !health.issues.is_empty() {
         let mut list = Column::new().spacing(5);
         for issue in health.issues.iter().take(6) {
             let ic = health_color(issue.level, pal);
+            let plan_opt = suggest_quick_fix_for_issue(alias, issue, docker);
+            let mut top_issue_row = row![
+                tinted_pill(issue.level.label_cn(), ic, pal),
+                text(&issue.title)
+                    .size(12)
+                    .color(pal.fg)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if let Some(plan) = plan_opt {
+                top_issue_row = top_issue_row.push(ghost_border_button(
+                    plan.button_label.clone(),
+                    Message::OpenQuickFixModal(plan),
+                    pal.primary,
+                    pal,
+                ));
+            }
             list = list.push(
                 container(
                     column![
-                        row![
-                            tinted_pill(issue.level.label_cn(), ic, pal),
-                            text(&issue.title)
-                                .size(12)
-                                .color(pal.fg)
-                                .wrapping(text::Wrapping::WordOrGlyph),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
+                        top_issue_row,
                         text(&issue.detail)
                             .size(11)
                             .color(pal.fg_secondary)

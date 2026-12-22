@@ -148,8 +148,8 @@ pub fn evaluate_node_health(
             issues.push(HealthIssue {
                 code: "host_oom".into(),
                 level: HealthLevel::Critical,
-                title: "检测到进程因内存耗尽被系统终止 (OOM)".into(),
-                detail: "服务器内存不足触发了内核 OOM Killer，可能导致网站或数据库意外退出。".into(),
+                title: "检测到程序因内存耗尽被系统强制关闭".into(),
+                detail: "服务器内存不足触发了系统保护机制 (OOM)，可能导致网站或数据库意外退出。".into(),
                 target: None,
             });
         }
@@ -388,7 +388,7 @@ fn evaluate_docker_health(
                 level: HealthLevel::Critical,
                 title: format!("应用 {} 已全部停止（0/{} 运行{}）", proj, total, reason),
                 detail: format!(
-                    "Compose 应用组 {} 下全部 {} 个容器当前未运行，业务可能已不可访问。",
+                    "应用组 {} 下全部 {} 个组件当前未运行，业务可能已不可访问。",
                     proj, total
                 ),
                 target: Some(proj.to_string()),

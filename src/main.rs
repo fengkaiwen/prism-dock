@@ -7,6 +7,7 @@ mod collector_host;
 mod correlator;
 mod health;
 mod model;
+mod quick_fix;
 mod relay;
 mod remote_assist;
 mod ssh_config;
@@ -20,6 +21,7 @@ mod ui;
 mod ui_agent;
 mod ui_alerts;
 mod ui_chart;
+mod ui_simple;
 mod ui_vendor;
 mod vendor;
 

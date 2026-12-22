@@ -8,6 +8,7 @@ use crate::model::{
     PortBindingInfo, PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo,
     TimelineEvent, MAX_HISTORY_POINTS, MAX_LOG_LINES,
 };
+use crate::quick_fix::{HelpRequestInput, QuickFixPlan};
 use crate::relay::{generate_relay_keypair, RelayTunnelStatus};
 use crate::remote_assist::{AssistStatus, RemoteAssistAuditView};
 use crate::ssh_manage::{
@@ -22,6 +23,10 @@ use crate::ui_alerts::{
     AlertSettingsModalState,
 };
 use crate::ui_chart::{ChartKind, LiquidGlassBackdrop, MetricAreaChart};
+use crate::ui_simple::{
+    view_help_modal, view_quick_fix_modal, view_simple_workspace, HelpModalState,
+    QuickFixModalState, ViewMode,
+};
 use crate::ui_vendor::{
     view_assist_audit_dialog, view_remote_assist_bar, view_vendor_center_dialog,
     VendorCenterModalState, VendorModalTab,
@@ -202,6 +207,8 @@ pub enum ActiveOverlay {
         alias: String,
         view: Option<RemoteAssistAuditView>,
     },
+    QuickFix(QuickFixModalState),
+    Help(HelpModalState),
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +398,24 @@ pub enum Message {
         customer_name: String,
         socket_path: String,
     },
+    // Customer Simple View, One-Click Fix & One-Click Help (P4)
+    SetViewMode(ViewMode),
+    ToggleCustomerAgentVisibility,
+    OpenQuickFixModal(QuickFixPlan),
+    QuickFixToggleRawCmd,
+    ConfirmExecuteQuickFix,
+    OpenHelpModal {
+        alias: String,
+        focus_container: Option<String>,
+        extra_log: Option<String>,
+    },
+    HelpNoteChanged(String),
+    SubmitHelpRequest,
+    OpHelpWeComChanged(String),
+    OpHelpDingTalkUrlChanged(String),
+    OpHelpDingTalkSecretChanged(String),
+    OpHelpFeishuUrlChanged(String),
+    OpHelpFeishuSecretChanged(String),
 }
 
 pub struct MonitorApp {
@@ -408,6 +433,8 @@ pub struct MonitorApp {
     alert_settings: AlertSettings,
     vendor: VendorRuntimeState,
     relay_status: RelayTunnelStatus,
+    view_mode: ViewMode,
+    view_mode_override: Option<ViewMode>,
     sidebar_search: String,
     search_query: String,
     log_drawer: Option<ActiveLogDrawer>,
@@ -433,6 +460,12 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
     let native_tray = init_main_thread_tray();
     let (win_id, open_task) = window::open(build_transparent_window_settings());
 
+    let vendor = VendorRuntimeState::load_from_disk();
+    let initial_view_mode = match vendor.mode {
+        AppMode::Customer => ViewMode::Simple,
+        AppMode::Operator => ViewMode::Pro,
+    };
+
     let app = MonitorApp {
         prefs,
         native_tray,
@@ -446,8 +479,10 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         history_range: HistoryRange::Min30,
         timeline_events: Vec::new(),
         alert_settings: AlertSettings::default(),
-        vendor: VendorRuntimeState::load_from_disk(),
+        vendor,
         relay_status: RelayTunnelStatus::Inactive,
+        view_mode: initial_view_mode,
+        view_mode_override: None,
         sidebar_search: String::new(),
         search_query: String::new(),
         log_drawer: None,
@@ -621,6 +656,12 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             ) || matches!(
                 state.overlay,
                 Some(ActiveOverlay::ConfirmDelete { is_deleting: true, .. })
+            ) || matches!(
+                state.overlay,
+                Some(ActiveOverlay::QuickFix(ref q)) if q.running
+            ) || matches!(
+                state.overlay,
+                Some(ActiveOverlay::Help(ref h)) if h.sending
             );
             if !busy {
                 release_agent_dialog(state, "用户取消了添加");
@@ -1449,6 +1490,105 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::SetViewMode(mode) => {
+            state.view_mode = mode;
+            state.view_mode_override = Some(mode);
+            Task::none()
+        }
+        Message::ToggleCustomerAgentVisibility => {
+            state.prefs.show_agent_in_customer_mode = !state.prefs.show_agent_in_customer_mode;
+            state.prefs.save();
+            Task::none()
+        }
+        Message::OpenQuickFixModal(plan) => {
+            state.overlay = Some(ActiveOverlay::QuickFix(QuickFixModalState::new(plan)));
+            Task::none()
+        }
+        Message::QuickFixToggleRawCmd => {
+            if let Some(ActiveOverlay::QuickFix(ref mut q)) = state.overlay {
+                q.show_raw_command = !q.show_raw_command;
+            }
+            Task::none()
+        }
+        Message::ConfirmExecuteQuickFix => {
+            let plan_opt = match state.overlay {
+                Some(ActiveOverlay::QuickFix(ref mut q)) if !q.running => {
+                    q.running = true;
+                    Some(q.plan.clone())
+                }
+                _ => None,
+            };
+            if let (Some(plan), Some(ref tx)) = (plan_opt, &state.cmd_tx) {
+                let _ = tx.send(BackendCommand::ExecuteQuickFix(plan));
+            }
+            Task::none()
+        }
+        Message::OpenHelpModal {
+            alias,
+            focus_container,
+            extra_log,
+        } => {
+            state.overlay = Some(ActiveOverlay::Help(HelpModalState::new(
+                alias,
+                focus_container,
+                extra_log,
+            )));
+            Task::none()
+        }
+        Message::HelpNoteChanged(v) => {
+            if let Some(ActiveOverlay::Help(ref mut h)) = state.overlay {
+                h.user_note = v;
+            }
+            Task::none()
+        }
+        Message::SubmitHelpRequest => {
+            let req_opt = match state.overlay {
+                Some(ActiveOverlay::Help(ref mut h)) if !h.sending => {
+                    h.sending = true;
+                    Some(HelpRequestInput {
+                        alias: h.alias.clone(),
+                        user_note: h.user_note.clone(),
+                        focus_container: h.focus_container.clone(),
+                        extra_log_excerpt: h.extra_log_excerpt.clone(),
+                    })
+                }
+                _ => None,
+            };
+            if let (Some(req), Some(ref tx)) = (req_opt, &state.cmd_tx) {
+                let _ = tx.send(BackendCommand::SendHelpRequest(req));
+            }
+            Task::none()
+        }
+        Message::OpHelpWeComChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_help_wecom = v;
+            }
+            Task::none()
+        }
+        Message::OpHelpDingTalkUrlChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_help_dingtalk_url = v;
+            }
+            Task::none()
+        }
+        Message::OpHelpDingTalkSecretChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_help_dingtalk_secret = v;
+            }
+            Task::none()
+        }
+        Message::OpHelpFeishuUrlChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_help_feishu_url = v;
+            }
+            Task::none()
+        }
+        Message::OpHelpFeishuSecretChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_help_feishu_secret = v;
+            }
+            Task::none()
+        }
     }
 }
 
@@ -1669,7 +1809,14 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             Task::none()
         }
         BackendEvent::VendorStateUpdated(vs) => {
+            let mode_changed = state.vendor.mode != vs.mode;
             state.vendor = vs;
+            if mode_changed && state.view_mode_override.is_none() {
+                state.view_mode = match state.vendor.mode {
+                    AppMode::Customer => ViewMode::Simple,
+                    AppMode::Operator => ViewMode::Pro,
+                };
+            }
             Task::none()
         }
         BackendEvent::NodePollingModeChanged { alias, mode } => {
@@ -1727,6 +1874,39 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
                 f.relay_loading = false;
                 f.online_relay_customers = Some(res);
+            }
+            Task::none()
+        }
+        BackendEvent::QuickFixFinished(res) => {
+            if let Some(ActiveOverlay::QuickFix(ref mut q)) = state.overlay {
+                q.running = false;
+                q.result = Some(res.clone());
+            } else {
+                state.toast = Some(ToastBanner {
+                    is_error: !res.ok,
+                    message: res.verified_summary,
+                });
+            }
+            Task::none()
+        }
+        BackendEvent::HelpRequestFinished(res) => {
+            if let Some(ActiveOverlay::Help(ref mut h)) = state.overlay {
+                h.sending = false;
+                h.result = Some(res.clone());
+            } else {
+                let msg = if !res.sent_channels.is_empty() {
+                    format!(
+                        "服务器 `{}` 求助已推送至：{}",
+                        res.alias,
+                        res.sent_channels.join("、")
+                    )
+                } else {
+                    format!("已生成服务器 `{}` 的脱敏求助诊断包", res.alias)
+                };
+                state.toast = Some(ToastBanner {
+                    is_error: false,
+                    message: msg,
+                });
             }
             Task::none()
         }
@@ -2369,10 +2549,15 @@ fn view_sidebar_node_card<'a>(
         let hc = health_color(node.health.level, pal);
         let short_h: String = node.health.headline.chars().take(28).collect();
         card_col = card_col.push(
-            text(format!("{} {}", node.health.level.emoji(), short_h))
-                .size(10.5)
-                .color(hc)
-                .wrapping(text::Wrapping::WordOrGlyph),
+            row![
+                text("●").size(9.5).color(hc),
+                text(short_h)
+                    .size(10.5)
+                    .color(hc)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
         );
     }
 
@@ -2557,14 +2742,28 @@ fn view_main_workspace(
         return col.into();
     };
 
-    let sub_bar = view_segmented_toolbar(node, state.active_tab, &state.search_query, layout, pal);
-    col = col.push(sub_bar);
+    let show_pro_toolbar =
+        state.view_mode == ViewMode::Pro || !node.connection.is_online();
+    if show_pro_toolbar && node.connection.is_online() {
+        let sub_bar =
+            view_segmented_toolbar(node, state.active_tab, &state.search_query, layout, pal);
+        col = col.push(sub_bar);
+    }
 
     let main_body: Element<'_, Message> = if matches!(node.connection, ConnectionState::Connecting)
     {
         view_connecting_card(node, pal)
     } else if !node.connection.is_online() {
         view_offline_diagnostic(node, pal)
+    } else if state.view_mode == ViewMode::Simple {
+        view_simple_workspace(
+            node,
+            &state.timeline_events,
+            state.vendor.active_vendor_profile(),
+            &state.relay_status,
+            layout.main_w < 740.0,
+            pal,
+        )
     } else {
         match state.active_tab {
             WorkspaceTab::Overview => view_overview_tab(
@@ -2644,9 +2843,43 @@ fn view_floating_header_bar(
         "🔗 绑定服务商"
     };
 
+    let view_mode_toggle = container(
+        row![
+            segmented_pill_item(
+                ViewMode::Simple.label_cn(),
+                state.view_mode == ViewMode::Simple,
+                Message::SetViewMode(ViewMode::Simple),
+                pal,
+            ),
+            segmented_pill_item(
+                ViewMode::Pro.label_cn(),
+                state.view_mode == ViewMode::Pro,
+                Message::SetViewMode(ViewMode::Pro),
+                pal,
+            ),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.subtle_row_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let show_agent_btn = state.vendor.mode == AppMode::Operator
+        || state.prefs.show_agent_in_customer_mode
+        || !state.agent.key_draft.trim().is_empty()
+        || state.agent.open;
+
     let mut right_controls = Row::new()
         .spacing(6)
         .align_y(Alignment::Center)
+        .push(view_mode_toggle)
         .push(ghost_border_button(
             vendor_btn_label,
             Message::OpenVendorCenterModal,
@@ -2662,19 +2895,23 @@ fn view_floating_header_bar(
             Message::OpenAlertSettingsModal,
             alert_btn_color,
             pal,
-        ))
-        .push(ghost_border_button(
+        ));
+
+    if show_agent_btn {
+        right_controls = right_controls.push(ghost_border_button(
             if state.agent.open { "✦ 收起助手" } else { "✦ 运维助手" },
             Message::ToggleAgentPanel,
             pal.primary,
             pal,
-        ))
-        .push(ghost_border_button(
-            mode_toggle_label,
-            Message::ToggleLightDarkClicked,
-            pal.fg,
-            pal,
         ));
+    }
+
+    right_controls = right_controls.push(ghost_border_button(
+        mode_toggle_label,
+        Message::ToggleLightDarkClicked,
+        pal.fg,
+        pal,
+    ));
 
     if let Some(node) = selected_node {
         right_controls = right_controls.push(ghost_border_button(
@@ -2683,12 +2920,14 @@ fn view_floating_header_bar(
             pal.fg_secondary,
             pal,
         ));
-        right_controls = right_controls.push(ghost_border_button(
-            if layout.compact_header { "删除" } else { "删除节点" },
-            Message::RequestDeleteServer(node.config.alias.clone()),
-            pal.destructive,
-            pal,
-        ));
+        if state.view_mode == ViewMode::Pro || !node.connection.is_online() {
+            right_controls = right_controls.push(ghost_border_button(
+                if layout.compact_header { "删除" } else { "删除节点" },
+                Message::RequestDeleteServer(node.config.alias.clone()),
+                pal.destructive,
+                pal,
+            ));
+        }
     }
 
     let header_inner: Element<'_, Message> = if let Some(node) = selected_node {
@@ -2999,6 +3238,16 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
             Message::ReconnectClicked(node.config.alias.clone()),
             pal.primary,
             pal,
+        ))
+        .push(primary_filled_button(
+            "向服务商一键求助",
+            Message::OpenHelpModal {
+                alias: node.config.alias.clone(),
+                focus_container: None,
+                extra_log: None,
+            },
+            pal,
+            false,
         ));
 
     if let ConnectionState::HostKeyChanged { host, port, .. } = &node.connection {
@@ -3081,7 +3330,12 @@ fn view_overview_tab<'a>(
     layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
-    let health_banner = view_health_banner(&node.health, pal);
+    let health_banner = view_health_banner(
+        &node.config.alias,
+        &node.health,
+        node.docker.available.then_some(&node.docker),
+        pal,
+    );
     let range_bar = view_history_range_bar(range, node.chart_samples_for(range).len(), pal);
     let hw_grid = view_hardware_four_grid(node, range, layout, pal);
     let disks_bar = view_disks_strip(node, layout, pal);
@@ -4348,11 +4602,19 @@ fn view_overlay_layer<'a>(
             is_deleting,
         } => view_delete_confirm_dialog(alias, plan, *is_deleting, pal),
         ActiveOverlay::AlertSettings(form) => view_alert_settings_dialog(form, pal),
-        ActiveOverlay::VendorCenter(form) => {
-            view_vendor_center_dialog(form, &state.vendor, &state.server_order, pal)
-        }
+        ActiveOverlay::VendorCenter(form) => view_vendor_center_dialog(
+            form,
+            &state.vendor,
+            &state.server_order,
+            state.prefs.show_agent_in_customer_mode,
+            pal,
+        ),
         ActiveOverlay::RemoteAssistAudit { alias, view } => {
             view_assist_audit_dialog(Some(alias.as_str()), view.as_ref(), pal)
+        }
+        ActiveOverlay::QuickFix(modal) => view_quick_fix_modal(modal, pal),
+        ActiveOverlay::Help(modal) => {
+            view_help_modal(modal, state.vendor.active_vendor_profile(), pal)
         }
     };
 
@@ -4942,7 +5204,7 @@ fn route_hint(node: &NodeViewState) -> Option<String> {
     }
 }
 
-fn mini_bar<'a>(pct: f32, color: Color, pal: GlassPalette) -> Element<'a, Message> {
+pub(crate) fn mini_bar<'a>(pct: f32, color: Color, pal: GlassPalette) -> Element<'a, Message> {
     progress_bar(0.0..=100.0, pct.clamp(0.0, 100.0))
         .girth(4.5)
         .style(move |_t| progress_bar::Style {
