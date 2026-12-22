@@ -228,7 +228,16 @@ impl HostResolver<'_> {
         let (target, proxy_jump) = self.hop(alias);
         let mut visiting = vec![alias.to_string()];
         let jumps = self.resolve_jumps(proxy_jump, &mut visiting, 0);
-        SshRoute { target, jumps }
+        let relay_socket = self
+            .blocks
+            .iter()
+            .find(|b| b.aliases.iter().any(|a| a == alias))
+            .and_then(|b| b.relay_socket.clone());
+        SshRoute {
+            target,
+            jumps,
+            relay_socket,
+        }
     }
 
     /// Expands a `ProxyJump a,b,...` list into the ordered hop chain. Per OpenSSH semantics only the
@@ -364,6 +373,7 @@ struct RawHostBlock {
     identities_only: Option<bool>,
     host_key_alias: Option<String>,
     proxy_jump: Option<Vec<String>>,
+    relay_socket: Option<String>,
     comment_note: Option<String>,
 }
 
@@ -393,6 +403,7 @@ fn clean_comment_line(raw: &str) -> String {
 fn scan_host_blocks(content: &str) -> Vec<RawHostBlock> {
     let mut blocks: Vec<RawHostBlock> = Vec::new();
     let mut pending_comments: Vec<String> = Vec::new();
+    let mut pending_relay_socket: Option<String> = None;
     let mut seen_first_host = false;
 
     for raw_line in content.lines() {
@@ -403,10 +414,19 @@ fn scan_host_blocks(content: &str) -> Vec<RawHostBlock> {
             if !seen_first_host {
                 pending_comments.clear();
             }
+            pending_relay_socket = None;
             continue;
         }
 
         if line.starts_with('#') {
+            let stripped = line.trim_start_matches('#').trim();
+            if let Some(rest) = stripped.strip_prefix("prism-relay-socket:") {
+                let sock = rest.trim();
+                if !sock.is_empty() {
+                    pending_relay_socket = Some(sock.to_string());
+                }
+                continue;
+            }
             let cleaned = clean_comment_line(line);
             if !cleaned.is_empty() {
                 pending_comments.push(cleaned);
@@ -430,9 +450,11 @@ fn scan_host_blocks(content: &str) -> Vec<RawHostBlock> {
 
             let note = pending_comments.last().cloned();
             pending_comments.clear();
+            let relay_socket = pending_relay_socket.take();
 
             blocks.push(RawHostBlock {
                 aliases,
+                relay_socket,
                 comment_note: note,
                 ..Default::default()
             });

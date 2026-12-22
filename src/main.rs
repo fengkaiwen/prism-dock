@@ -7,6 +7,7 @@ mod collector_host;
 mod correlator;
 mod health;
 mod model;
+mod relay;
 mod remote_assist;
 mod ssh_config;
 mod ssh_host_key;
