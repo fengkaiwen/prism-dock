@@ -13,6 +13,10 @@ use crate::model::{
     BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, HealthLevel, HistoryRange,
     NodeHealthReport, NodePollingMode, ServerConfig, SshHop, SshRoute,
 };
+use crate::relay::{
+    list_online_relay_customers, register_relay_customer_in_ssh_config,
+    run_customer_relay_supervisor, CustomerRelayConfig, RelayTunnelStatus,
+};
 use crate::remote_assist::{
     check_remote_assist_status, enable_remote_assist, fetch_remote_assist_audit,
     revoke_remote_assist, AssistStatus,
@@ -160,6 +164,8 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
         let mut node_tasks: HashMap<String, NodeTask> = HashMap::new();
         let mut active_alias: Option<String> = None;
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
+        let (relay_target_tx, relay_target_rx) = watch::channel::<Option<(String, u16)>>(None);
+        let mut relay_task_abort: Option<tokio::task::AbortHandle> = None;
 
         let ssh_config_path = user_home_dir().join(".ssh").join("config");
         let mut ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
@@ -173,6 +179,17 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             &sessions,
             &vendor_state,
             active_alias.as_deref(),
+            headless_verify,
+        )
+        .await;
+        sync_customer_relay_supervisor(
+            &mut relay_task_abort,
+            &relay_target_tx,
+            &relay_target_rx,
+            &node_tasks,
+            &vendor_state,
+            active_alias.as_deref(),
+            &event_tx,
             headless_verify,
         )
         .await;
@@ -221,6 +238,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                             headless_verify,
                         )
                         .await;
+                        update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
                     }
                     continue;
                 }
@@ -243,6 +261,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         headless_verify,
                     )
                     .await;
+                    update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
                 }
                 BackendCommand::SetActiveNode { alias } => {
                     active_alias = alias;
@@ -253,6 +272,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         headless_verify,
                     )
                     .await;
+                    update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
                 }
                 BackendCommand::ReconnectNode { alias } => {
                     if let Some(task) = node_tasks.get(&alias) {
@@ -383,6 +403,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         headless_verify,
                     )
                     .await;
+                    update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
                 }
                 BackendCommand::UpdateAlertSettings(new_cfg) => {
                     if let Err(e) = new_cfg.save() {
@@ -446,6 +467,17 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         headless_verify,
                     )
                     .await;
+                    sync_customer_relay_supervisor(
+                        &mut relay_task_abort,
+                        &relay_target_tx,
+                        &relay_target_rx,
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        &event_tx,
+                        headless_verify,
+                    )
+                    .await;
                     refresh_all_assist_statuses(&sessions, &vendor_state, &event_tx).await;
                 }
                 BackendCommand::ExitOperatorMode => {
@@ -462,6 +494,17 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         headless_verify,
                     )
                     .await;
+                    sync_customer_relay_supervisor(
+                        &mut relay_task_abort,
+                        &relay_target_tx,
+                        &relay_target_rx,
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        &event_tx,
+                        headless_verify,
+                    )
+                    .await;
                 }
                 BackendCommand::ApplyCustomerBinding(binding) => {
                     if let Err(e) = binding.save() {
@@ -470,6 +513,17 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     let fresh = VendorRuntimeState::load_from_disk();
                     *vendor_state.write().await = fresh.clone();
                     let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                    sync_customer_relay_supervisor(
+                        &mut relay_task_abort,
+                        &relay_target_tx,
+                        &relay_target_rx,
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        &event_tx,
+                        headless_verify,
+                    )
+                    .await;
                     refresh_all_assist_statuses(&sessions, &vendor_state, &event_tx).await;
                 }
                 BackendCommand::ClearCustomerBinding => {
@@ -479,6 +533,17 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     let fresh = VendorRuntimeState::load_from_disk();
                     *vendor_state.write().await = fresh.clone();
                     let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                    sync_customer_relay_supervisor(
+                        &mut relay_task_abort,
+                        &relay_target_tx,
+                        &relay_target_rx,
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        &event_tx,
+                        headless_verify,
+                    )
+                    .await;
                 }
                 BackendCommand::SaveCustomerRegistry(reg) => {
                     if let Err(e) = reg.save() {
@@ -635,8 +700,131 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         }
                     });
                 }
+                BackendCommand::RefreshOnlineRelayCustomers => {
+                    let vs = vendor_state.read().await.clone();
+                    let relay_alias = find_relay_jump_alias(&node_tasks, &vs);
+                    let sess_opt = match relay_alias {
+                        Some(ref a) => sessions.read().await.get(a).cloned(),
+                        None => None,
+                    };
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let Some(op) = vs.operator else {
+                            let _ = tx
+                                .send(BackendEvent::OnlineRelayCustomersLoaded(Err(
+                                    "请先启用运维模式并配置中转服务器地址".into(),
+                                )))
+                                .await;
+                            return;
+                        };
+                        let Some(entry) = sess_opt else {
+                            let _ = tx
+                                .send(BackendEvent::OnlineRelayCustomersLoaded(Err(format!(
+                                    "未找到已在线的中转服务器（{}）SSH 连接，请确保中转机已在左侧列表在线",
+                                    op.profile.relay_host
+                                ))))
+                                .await;
+                            return;
+                        };
+                        let res = list_online_relay_customers(
+                            entry.handle.as_ref(),
+                            &op.profile.relay_user,
+                            &vs.customers,
+                        )
+                        .await;
+                        let _ = tx.send(BackendEvent::OnlineRelayCustomersLoaded(res)).await;
+                    });
+                }
+                BackendCommand::ConnectRelayCustomer {
+                    customer_id,
+                    customer_name,
+                    remote_user,
+                    relay_jump_alias,
+                    socket_path,
+                } => {
+                    let vs = vendor_state.read().await.clone();
+                    let priv_key = vs
+                        .operator
+                        .as_ref()
+                        .map(|o| o.support_private_key_path.clone())
+                        .unwrap_or_default();
+                    if priv_key.trim().is_empty() {
+                        let _ = event_tx
+                            .send(BackendEvent::RemoteAssistActionFinished {
+                                alias: customer_id,
+                                ok: false,
+                                message: "尚未配置服务商远程协助私钥，请在「运维模式配置」生成密钥对".into(),
+                            })
+                            .await;
+                    } else {
+                        match register_relay_customer_in_ssh_config(
+                            &customer_id,
+                            &customer_name,
+                            &remote_user,
+                            &priv_key,
+                            &relay_jump_alias,
+                            &socket_path,
+                        ) {
+                            Ok(()) => {
+                                let mut reg = vs.customers.clone();
+                                if reg.customers.iter().all(|c| c.id != customer_id) {
+                                    let _ = reg.upsert(crate::vendor::CustomerRecord {
+                                        id: customer_id.clone(),
+                                        name: customer_name.clone(),
+                                        contact: String::new(),
+                                        server_aliases: vec![customer_id.clone()],
+                                        access_mode: crate::vendor::CustomerAccessMode::Relay,
+                                        notes: String::new(),
+                                    });
+                                } else {
+                                    reg.assign_server(Some(&customer_id), &customer_id);
+                                }
+                                let _ = reg.save();
+                                let fresh = VendorRuntimeState::load_from_disk();
+                                *vendor_state.write().await = fresh.clone();
+                                let _ =
+                                    event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                                ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
+                                sync_nodes_incremental(
+                                    &mut node_tasks,
+                                    &event_tx,
+                                    &docker_clients,
+                                    &tray_stats,
+                                    &tray_handle,
+                                    &sessions,
+                                    &vendor_state,
+                                    Some(&customer_id),
+                                    headless_verify,
+                                )
+                                .await;
+                                let _ = event_tx
+                                    .send(BackendEvent::RemoteAssistActionFinished {
+                                        alias: customer_id.clone(),
+                                        ok: true,
+                                        message: format!(
+                                            "已接入内网客户 `{}`（经 {} 中转），正在建立监控连接",
+                                            customer_id, relay_jump_alias
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = event_tx
+                                    .send(BackendEvent::RemoteAssistActionFinished {
+                                        alias: customer_id,
+                                        ok: false,
+                                        message: e,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
                 BackendCommand::Shutdown => {
                     if let Some(prev) = active_log_abort.take() {
+                        prev.abort();
+                    }
+                    if let Some(prev) = relay_task_abort.take() {
                         prev.abort();
                     }
                     for (_, task) in node_tasks.drain() {
@@ -970,6 +1158,116 @@ async fn forward_and_snapshot(
             }
         }
     }
+}
+
+/// Finds the operator's `~/.ssh/config` alias matching `operator.profile.relay_host`.
+fn find_relay_jump_alias(
+    node_tasks: &HashMap<String, NodeTask>,
+    vs: &VendorRuntimeState,
+) -> Option<String> {
+    let relay_host = vs.operator.as_ref()?.profile.relay_host.trim();
+    if relay_host.is_empty() {
+        return None;
+    }
+    node_tasks
+        .iter()
+        .find(|(_, t)| t.cfg.hostname == relay_host || t.cfg.alias == relay_host)
+        .map(|(a, _)| a.clone())
+}
+
+fn update_relay_target(
+    target_tx: &watch::Sender<Option<(String, u16)>>,
+    node_tasks: &HashMap<String, NodeTask>,
+    active_alias: Option<&str>,
+) {
+    let chosen_task = active_alias
+        .and_then(|a| node_tasks.get(a))
+        .or_else(|| {
+            node_tasks
+                .iter()
+                .min_by_key(|(k, _)| *k)
+                .map(|(_, v)| v)
+        });
+    let chosen = chosen_task.map(|t| {
+        if let Some(direct) = t.cfg.routes.iter().find(|r| r.is_direct()) {
+            (direct.target.hostname.clone(), direct.target.port)
+        } else {
+            (t.cfg.hostname.clone(), t.cfg.port)
+        }
+    });
+    if *target_tx.borrow() != chosen {
+        let _ = target_tx.send(chosen);
+    }
+}
+
+async fn sync_customer_relay_supervisor(
+    relay_task_abort: &mut Option<tokio::task::AbortHandle>,
+    target_tx: &watch::Sender<Option<(String, u16)>>,
+    target_rx: &watch::Receiver<Option<(String, u16)>>,
+    node_tasks: &HashMap<String, NodeTask>,
+    vendor_state: &SharedVendorState,
+    active_alias: Option<&str>,
+    event_tx: &futures_mpsc::Sender<BackendEvent>,
+    headless_verify: bool,
+) {
+    if let Some(prev) = relay_task_abort.take() {
+        prev.abort();
+    }
+    update_relay_target(target_tx, node_tasks, active_alias);
+    if headless_verify {
+        return;
+    }
+
+    let vs = vendor_state.read().await.clone();
+    if vs.mode != AppMode::Customer {
+        let mut tx = event_tx.clone();
+        let _ = tx
+            .send(BackendEvent::RelayTunnelStatusChanged(
+                RelayTunnelStatus::Inactive,
+            ))
+            .await;
+        return;
+    }
+    let Some(binding) = vs.customer_binding else {
+        let mut tx = event_tx.clone();
+        let _ = tx
+            .send(BackendEvent::RelayTunnelStatusChanged(
+                RelayTunnelStatus::Inactive,
+            ))
+            .await;
+        return;
+    };
+    let Some(pem) = binding
+        .profile
+        .relay_private_key_pem
+        .filter(|s| !s.trim().is_empty())
+    else {
+        let mut tx = event_tx.clone();
+        let _ = tx
+            .send(BackendEvent::RelayTunnelStatusChanged(
+                RelayTunnelStatus::Inactive,
+            ))
+            .await;
+        return;
+    };
+    if binding.profile.relay_host.trim().is_empty() {
+        return;
+    }
+
+    let cfg = CustomerRelayConfig {
+        customer_id: binding.customer_id,
+        relay_host: binding.profile.relay_host,
+        relay_port: binding.profile.relay_port,
+        relay_user: binding.profile.relay_user,
+        relay_private_key_pem: pem,
+    };
+    let rx_c = target_rx.clone();
+    let tx_c = event_tx.clone();
+    let join = tokio::spawn(run_customer_relay_supervisor(cfg, rx_c, move |st| {
+        let mut t = tx_c.clone();
+        let _ = t.try_send(BackendEvent::RelayTunnelStatusChanged(st));
+    }));
+    *relay_task_abort = Some(join.abort_handle());
 }
 
 async fn desired_polling_mode(
@@ -1505,9 +1803,14 @@ async fn connect_route(
         }
 
         let t0 = Instant::now();
+        let target_relay_sock = if is_target {
+            route.relay_socket.as_deref()
+        } else {
+            None
+        };
         let opened = match jumps.last() {
             None => open_tcp_session(hop, first_hop_timeout).await,
-            Some(via) => open_tunneled_session(via, hop).await,
+            Some(via) => open_tunneled_session(via, hop, target_relay_sock).await,
         };
         let mut session = opened.map_err(|s| prefix_detail(s, &prefix))?;
         let rtt_ms = t0.elapsed().as_millis().min(9999) as u32;
@@ -1569,21 +1872,36 @@ async fn open_tcp_session(
     }
 }
 
-/// Opens `direct-tcpip` through an authenticated jump session and runs the SSH handshake over it.
+/// Opens `direct-tcpip` (or `direct-streamlocal` for intranet customer relay sockets) through an
+/// authenticated jump session and runs the SSH handshake over it.
 async fn open_tunneled_session(
     via: &russh::client::Handle<SshClientHandler>,
     hop: &SshHop,
+    relay_socket: Option<&str>,
 ) -> Result<russh::client::Handle<SshClientHandler>, ConnectionState> {
     let (kh_host, kh_port) = lookup_target_for_hop(hop);
     let ssh_cfg = ssh_client_config(&kh_host, kh_port);
     let (handler, mismatch_slot) = SshClientHandler::new(kh_host, kh_port, true);
     let fut = async {
-        let channel = via
-            .channel_open_direct_tcpip(hop.hostname.clone(), u32::from(hop.port), "127.0.0.1", 0)
-            .await
-            .map_err(|e| ConnectionState::Offline {
-                detail: format!("跳板无法转发到 {}:{}: {}", hop.hostname, hop.port, e),
-            })?;
+        let channel = match relay_socket {
+            Some(sock_path) => via
+                .channel_open_direct_streamlocal(sock_path)
+                .await
+                .map_err(|e| ConnectionState::Offline {
+                    detail: format!("客户内网中转通道未在线或不可达 ({}): {}", sock_path, e),
+                })?,
+            None => via
+                .channel_open_direct_tcpip(
+                    hop.hostname.clone(),
+                    u32::from(hop.port),
+                    "127.0.0.1",
+                    0,
+                )
+                .await
+                .map_err(|e| ConnectionState::Offline {
+                    detail: format!("跳板无法转发到 {}:{}: {}", hop.hostname, hop.port, e),
+                })?,
+        };
         russh::client::connect_stream(ssh_cfg, channel.into_stream(), handler)
             .await
             .map_err(|e| {

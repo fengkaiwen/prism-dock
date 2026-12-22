@@ -25,20 +25,27 @@ pub struct SshHop {
 pub struct SshRoute {
     pub target: SshHop,
     pub jumps: Vec<SshHop>,
+    /// Optional remote Unix socket path on the final jump/relay host (`# prism-relay-socket: ...`).
+    /// When set, the final hop connects via `direct-streamlocal@openssh.com` instead of TCP.
+    pub relay_socket: Option<String>,
 }
 
 impl SshRoute {
     pub fn is_direct(&self) -> bool {
-        self.jumps.is_empty()
+        self.jumps.is_empty() && self.relay_socket.is_none()
     }
 
-    /// Human-readable route label, e.g. `直连 192.168.31.172` or `经 server-145 跳板`.
+    /// Human-readable route label, e.g. `直连 192.168.31.172`, `经 server-145 跳板`, or `经 server-145 中转隧道`.
     pub fn label(&self) -> String {
         if self.jumps.is_empty() {
             format!("直连 {}", self.target.hostname)
         } else {
             let chain: Vec<&str> = self.jumps.iter().map(|h| h.alias.as_str()).collect();
-            format!("经 {} 跳板", chain.join(" → "))
+            if self.relay_socket.is_some() {
+                format!("经 {} 中转隧道", chain.join(" → "))
+            } else {
+                format!("经 {} 跳板", chain.join(" → "))
+            }
         }
     }
 }
@@ -75,6 +82,7 @@ impl ServerConfig {
                 host_key_alias: None,
             },
             jumps: Vec::new(),
+            relay_socket: None,
         }]
     }
 
@@ -640,6 +648,14 @@ pub enum BackendCommand {
     FetchRemoteAssistAudit {
         alias: String,
     },
+    RefreshOnlineRelayCustomers,
+    ConnectRelayCustomer {
+        customer_id: String,
+        customer_name: String,
+        remote_user: String,
+        relay_jump_alias: String,
+        socket_path: String,
+    },
     Shutdown,
     Agent(crate::agent::runtime::AgentCommand),
 }
@@ -693,6 +709,8 @@ pub enum BackendEvent {
         message: String,
     },
     RemoteAssistAuditLoaded(crate::remote_assist::RemoteAssistAuditView),
+    RelayTunnelStatusChanged(crate::relay::RelayTunnelStatus),
+    OnlineRelayCustomersLoaded(Result<Vec<crate::relay::OnlineRelayCustomer>, String>),
     ContainerLogBatch {
         alias: String,
         container_id: String,

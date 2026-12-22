@@ -1,6 +1,7 @@
 //! Vendor Center modal (Customer binding code / Operator Mode & customer directory),
 //! Remote Assistance status strip, and server-side Vendor Audit Log viewer.
 
+use crate::relay::{OnlineRelayCustomer, RelayTunnelStatus};
 use crate::remote_assist::{AssistStatus, RemoteAssistAuditView};
 use crate::theme::{with_alpha, GlassPalette};
 use crate::ui::{
@@ -38,6 +39,8 @@ pub struct VendorCenterModalState {
     pub op_relay_host: String,
     pub op_relay_port: String,
     pub op_relay_user: String,
+    pub op_relay_privkey_pem: Option<String>,
+    pub op_relay_pubkey_preview: String,
     pub op_low_freq: bool,
     // Customer directory editor
     pub cust_id: String,
@@ -45,6 +48,9 @@ pub struct VendorCenterModalState {
     pub cust_contact: String,
     pub cust_access: CustomerAccessMode,
     pub cust_notes: String,
+    pub relay_remote_user: String,
+    pub online_relay_customers: Option<Result<Vec<OnlineRelayCustomer>, String>>,
+    pub relay_loading: bool,
     pub generated_binding_code: Option<(String, String)>,
     pub feedback: Option<(bool, String)>,
 }
@@ -56,6 +62,13 @@ impl VendorCenterModalState {
             AppMode::Operator => VendorModalTab::Customers,
         };
         let op = vs.operator.clone().unwrap_or_default();
+        let relay_pub = crate::ssh_config::user_home_dir()
+            .join(".ssh")
+            .join("id_ed25519_prismdock_relay.pub");
+        let op_relay_pubkey_preview = std::fs::read_to_string(relay_pub)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         Self {
             tab: default_tab,
             binding_code_input: String::new(),
@@ -76,12 +89,17 @@ impl VendorCenterModalState {
             } else {
                 op.profile.relay_user
             },
+            op_relay_privkey_pem: op.profile.relay_private_key_pem,
+            op_relay_pubkey_preview,
             op_low_freq: op.low_freq_polling_enabled,
             cust_id: String::new(),
             cust_name: String::new(),
             cust_contact: String::new(),
             cust_access: CustomerAccessMode::Direct,
             cust_notes: String::new(),
+            relay_remote_user: "root".into(),
+            online_relay_customers: None,
+            relay_loading: false,
             generated_binding_code: None,
             feedback: None,
         }
@@ -106,6 +124,9 @@ impl VendorCenterModalState {
         } else {
             self.op_relay_user.trim().to_string()
         };
+        if self.op_relay_privkey_pem.is_some() {
+            base.profile.relay_private_key_pem = self.op_relay_privkey_pem.clone();
+        }
         base.support_private_key_path = self.op_privkey_path.trim().to_string();
         base.low_freq_polling_enabled = self.op_low_freq;
         base.profile.validate()?;
@@ -118,6 +139,7 @@ impl VendorCenterModalState {
 pub fn view_remote_assist_bar<'a>(
     alias: &'a str,
     status: &'a AssistStatus,
+    relay_status: &'a RelayTunnelStatus,
     profile: &'a VendorProfile,
     busy: bool,
     pal: GlassPalette,
@@ -181,9 +203,27 @@ pub fn view_remote_assist_bar<'a>(
         );
     }
 
+    let mut left_row = Row::new()
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(tinted_pill(status.label_cn(), pill_col, pal));
+
+    match relay_status {
+        RelayTunnelStatus::Online { .. } => {
+            left_row = left_row.push(tinted_pill("内网中转: 在线", pal.primary, pal));
+        }
+        RelayTunnelStatus::Connecting { .. } => {
+            left_row = left_row.push(tinted_pill("内网中转: 连接中", pal.warning, pal));
+        }
+        RelayTunnelStatus::Error(_) => {
+            left_row = left_row.push(tinted_pill("内网中转: 异常", pal.destructive, pal));
+        }
+        RelayTunnelStatus::Inactive => {}
+    }
+
     container(
         row![
-            tinted_pill(status.label_cn(), pill_col, pal),
+            left_row,
             text(status_desc)
                 .size(12)
                 .color(pal.fg)
@@ -538,7 +578,7 @@ fn view_operator_setup_tab<'a>(
     col = col.push(
         row![
             labeled_field(
-                "中转服务器地址 (P3 预留)",
+                "中转服务器地址（内网客户反连入口）",
                 styled_text_input("47.122.105.145", &form.op_relay_host, Message::OpRelayHostChanged, false, pal),
                 pal
             )
@@ -550,13 +590,69 @@ fn view_operator_setup_tab<'a>(
             )
             .width(Length::FillPortion(1)),
             labeled_field(
-                "中转账号",
+                "中转受限账号",
                 styled_text_input("prism-relay", &form.op_relay_user, Message::OpRelayUserChanged, false, pal),
                 pal
             )
             .width(Length::FillPortion(2)),
         ]
         .spacing(8),
+    );
+
+    let relay_key_status = if form.op_relay_privkey_pem.is_some() {
+        "已配置中转专用密钥（生成绑定码时会自动包含，客户端开着即可反连中转机）"
+    } else {
+        "尚未生成中转专用密钥（点击右侧按钮一键生成，然后用 scripts/setup-relay-server.sh 初始化中转机）"
+    };
+    col = col.push(
+        container(
+            column![
+                row![
+                    text(relay_key_status)
+                        .size(11.5)
+                        .color(if form.op_relay_privkey_pem.is_some() {
+                            pal.success
+                        } else {
+                            pal.fg_secondary
+                        })
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    ghost_border_button(
+                        "一键生成中转密钥",
+                        Message::OpGenerateRelayKeypair,
+                        pal.primary,
+                        pal,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                if !form.op_relay_pubkey_preview.is_empty() {
+                    text(format!(
+                        "中转公钥 (~/.ssh/id_ed25519_prismdock_relay.pub): {}",
+                        form.op_relay_pubkey_preview.chars().take(68).collect::<String>()
+                    ))
+                    .size(10.5)
+                    .color(pal.fg_muted)
+                    .font(MONO_FONT)
+                } else {
+                    text("提示：中转机运行 `sudo bash scripts/setup-relay-server.sh ~/.ssh/id_ed25519_prismdock_relay.pub`")
+                        .size(10.5)
+                        .color(pal.fg_muted)
+                },
+            ]
+            .spacing(4),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }),
     );
 
     col = col.push(
@@ -607,6 +703,104 @@ fn view_customers_tab<'a>(
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(10);
+
+    // Online relay customers panel (Operator live discovery via relay server)
+    if vendor_state.mode == AppMode::Operator {
+        let mut relay_col = column![
+            row![
+                text("当前在线可远程客户（经内网中转通道）")
+                    .size(13)
+                    .color(pal.primary),
+                space::horizontal(),
+                text("登录账号:").size(11).color(pal.fg_muted),
+                container(styled_text_input(
+                    "root",
+                    &form.relay_remote_user,
+                    Message::RelayRemoteUserChanged,
+                    false,
+                    pal,
+                ))
+                .width(Length::Fixed(92.0)),
+                ghost_border_button(
+                    if form.relay_loading {
+                        "扫描中..."
+                    } else {
+                        "刷新在线客户"
+                    },
+                    Message::RefreshOnlineRelayCustomers,
+                    pal.primary,
+                    pal,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        match &form.online_relay_customers {
+            None => {
+                relay_col = relay_col.push(
+                    text("点击「刷新在线客户」扫描中转服务器上当前已连通反向通道的内网客户。")
+                        .size(11.5)
+                        .color(pal.fg_muted),
+                );
+            }
+            Some(Err(e)) => {
+                relay_col = relay_col.push(text(e).size(11.5).color(pal.destructive));
+            }
+            Some(Ok(list)) if list.is_empty() => {
+                relay_col = relay_col.push(
+                    text("当前没有在线的内网中转客户（客户打开 PrismDock 客户端后会自动上线）。")
+                        .size(11.5)
+                        .color(pal.fg_muted),
+                );
+            }
+            Some(Ok(list)) => {
+                for item in list {
+                    let display_name = item
+                        .customer_name
+                        .clone()
+                        .unwrap_or_else(|| item.customer_id.clone());
+                    let already_monitored = server_order.iter().any(|a| a == &item.customer_id);
+                    relay_col = relay_col.push(
+                        row![
+                            text("●").size(10).color(pal.success),
+                            text(display_name.clone()).size(12.5).color(pal.fg),
+                            tinted_pill(&item.customer_id, pal.primary, pal),
+                            text(&item.socket_path)
+                                .size(10.5)
+                                .color(pal.fg_muted)
+                                .font(MONO_FONT)
+                                .width(Length::Fill),
+                            if already_monitored {
+                                tinted_pill("已在监控列表", pal.success, pal)
+                            } else {
+                                primary_filled_button(
+                                    "一键接入监控",
+                                    Message::ConnectOnlineRelayCustomer {
+                                        customer_id: item.customer_id.clone(),
+                                        customer_name: display_name,
+                                        socket_path: item.socket_path.clone(),
+                                    },
+                                    pal,
+                                    false,
+                                )
+                            },
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+        }
+
+        col = col.push(
+            container(relay_col)
+                .padding(11)
+                .width(Length::Fill)
+                .style(move |_t| glass_card_style(pal)),
+        );
+    }
 
     // Add / edit customer form
     let access_row = row![

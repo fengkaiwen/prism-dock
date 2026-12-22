@@ -8,6 +8,7 @@ use crate::model::{
     PortBindingInfo, PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo,
     TimelineEvent, MAX_HISTORY_POINTS, MAX_LOG_LINES,
 };
+use crate::relay::{generate_relay_keypair, RelayTunnelStatus};
 use crate::remote_assist::{AssistStatus, RemoteAssistAuditView};
 use crate::ssh_manage::{
     analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionRequest,
@@ -362,6 +363,7 @@ pub enum Message {
     OpRelayHostChanged(String),
     OpRelayPortChanged(String),
     OpRelayUserChanged(String),
+    OpGenerateRelayKeypair,
     OpToggleLowFreq,
     OpSaveProfile,
     OpExitOperatorMode,
@@ -382,6 +384,13 @@ pub enum Message {
         enable: bool,
     },
     OpenRemoteAssistAudit(String),
+    RelayRemoteUserChanged(String),
+    RefreshOnlineRelayCustomers,
+    ConnectOnlineRelayCustomer {
+        customer_id: String,
+        customer_name: String,
+        socket_path: String,
+    },
 }
 
 pub struct MonitorApp {
@@ -398,6 +407,7 @@ pub struct MonitorApp {
     timeline_events: Vec<TimelineEvent>,
     alert_settings: AlertSettings,
     vendor: VendorRuntimeState,
+    relay_status: RelayTunnelStatus,
     sidebar_search: String,
     search_query: String,
     log_drawer: Option<ActiveLogDrawer>,
@@ -437,6 +447,7 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         timeline_events: Vec::new(),
         alert_settings: AlertSettings::default(),
         vendor: VendorRuntimeState::load_from_disk(),
+        relay_status: RelayTunnelStatus::Inactive,
         sidebar_search: String::new(),
         search_query: String::new(),
         log_drawer: None,
@@ -1058,9 +1069,14 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         }
         Message::OpenVendorCenterModal => {
             release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
-            state.overlay = Some(ActiveOverlay::VendorCenter(
-                VendorCenterModalState::from_state(&state.vendor),
-            ));
+            let mut modal = VendorCenterModalState::from_state(&state.vendor);
+            if state.vendor.mode == AppMode::Operator {
+                modal.relay_loading = true;
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::RefreshOnlineRelayCustomers);
+                }
+            }
+            state.overlay = Some(ActiveOverlay::VendorCenter(modal));
             Task::none()
         }
         Message::VendorTabSelected(tab) => {
@@ -1172,6 +1188,25 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::OpRelayUserChanged(v) => {
             if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
                 f.op_relay_user = v;
+            }
+            Task::none()
+        }
+        Message::OpGenerateRelayKeypair => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                match generate_relay_keypair() {
+                    Ok((priv_path, pem, pub_line)) => {
+                        f.op_relay_privkey_pem = Some(pem);
+                        f.op_relay_pubkey_preview = pub_line;
+                        f.feedback = Some((
+                            true,
+                            format!(
+                                "已生成中转专用密钥（{}），请记得点击「保存运维模式配置」并在中转机运行初始化脚本",
+                                priv_path.display()
+                            ),
+                        ));
+                    }
+                    Err(e) => f.feedback = Some((false, e)),
+                }
             }
             Task::none()
         }
@@ -1362,6 +1397,55 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             });
             if let Some(ref tx) = state.cmd_tx {
                 let _ = tx.send(BackendCommand::FetchRemoteAssistAudit { alias });
+            }
+            Task::none()
+        }
+        Message::RelayRemoteUserChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.relay_remote_user = v;
+            }
+            Task::none()
+        }
+        Message::RefreshOnlineRelayCustomers => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.relay_loading = true;
+            }
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::RefreshOnlineRelayCustomers);
+            }
+            Task::none()
+        }
+        Message::ConnectOnlineRelayCustomer {
+            customer_id,
+            customer_name,
+            socket_path,
+        } => {
+            let remote_user = match state.overlay {
+                Some(ActiveOverlay::VendorCenter(ref f)) if !f.relay_remote_user.trim().is_empty() => {
+                    f.relay_remote_user.trim().to_string()
+                }
+                _ => "root".to_string(),
+            };
+            let relay_host = state
+                .vendor
+                .operator
+                .as_ref()
+                .map(|o| o.profile.relay_host.trim().to_string())
+                .unwrap_or_default();
+            let jump_alias = state
+                .nodes
+                .values()
+                .find(|n| n.config.hostname == relay_host || n.config.alias == relay_host)
+                .map(|n| n.config.alias.clone())
+                .unwrap_or(relay_host);
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ConnectRelayCustomer {
+                    customer_id,
+                    customer_name,
+                    remote_user,
+                    relay_jump_alias: jump_alias,
+                    socket_path,
+                });
             }
             Task::none()
         }
@@ -1614,6 +1698,9 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             if let Some(node) = state.nodes.get_mut(&alias) {
                 node.assist_busy = false;
             }
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.feedback = Some((ok, message.clone()));
+            }
             state.toast = Some(ToastBanner {
                 is_error: !ok,
                 message,
@@ -1629,6 +1716,17 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 if open_alias == &view.alias {
                     *slot = Some(view);
                 }
+            }
+            Task::none()
+        }
+        BackendEvent::RelayTunnelStatusChanged(st) => {
+            state.relay_status = st;
+            Task::none()
+        }
+        BackendEvent::OnlineRelayCustomersLoaded(res) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.relay_loading = false;
+                f.online_relay_customers = Some(res);
             }
             Task::none()
         }
@@ -2474,6 +2572,7 @@ fn view_main_workspace(
                 state.history_range,
                 &state.timeline_events,
                 state.vendor.active_vendor_profile(),
+                &state.relay_status,
                 &state.search_query,
                 layout,
                 pal,
@@ -2977,6 +3076,7 @@ fn view_overview_tab<'a>(
     range: HistoryRange,
     timeline_events: &'a [TimelineEvent],
     vendor_profile: Option<&'a crate::vendor::VendorProfile>,
+    relay_status: &'a RelayTunnelStatus,
     query: &'a str,
     layout: LayoutMetrics,
     pal: GlassPalette,
@@ -2999,6 +3099,7 @@ fn view_overview_tab<'a>(
         content = content.push(view_remote_assist_bar(
             &node.config.alias,
             &node.assist_status,
+            relay_status,
             profile,
             node.assist_busy,
             pal,
