@@ -377,8 +377,14 @@ pub enum Message {
     AgentStop,
     AgentReset,
     AgentConfirm(u64, bool),
+    AgentToggleConfirmRawCmd(u64),
     AgentToggleTool(u64),
     AgentCopyToolOutput(u64),
+    AskAgentAboutIssue {
+        alias: String,
+        issue_title: String,
+        issue_detail: String,
+    },
     AgentToggleSettings,
     AgentPresetSelected(&'static str),
     AgentBaseUrlChanged(String),
@@ -1060,6 +1066,34 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::AgentConfirm(request_id, approve) => {
             if let Some(approve) = state.agent.decide(request_id, approve) {
                 send_agent(state, AgentCommand::Confirm { request_id, approve });
+            }
+            Task::none()
+        }
+        Message::AgentToggleConfirmRawCmd(request_id) => {
+            state.agent.toggle_confirm_raw_cmd(request_id);
+            Task::none()
+        }
+        Message::AskAgentAboutIssue {
+            alias,
+            issue_title,
+            issue_detail,
+        } => {
+            state.agent.open = true;
+            state.agent.settings_open = false;
+            if !state.agent.busy {
+                let prompt = if issue_detail.trim().is_empty() {
+                    format!(
+                        "服务器 `{}` 当前异常：{}。请先用只读诊断工具查明根因，并用通俗中文给出处理建议。",
+                        alias, issue_title
+                    )
+                } else {
+                    format!(
+                        "服务器 `{}` 当前异常：{}（{}）。请先用只读诊断工具查明根因，并用通俗中文给出处理建议。",
+                        alias, issue_title, issue_detail
+                    )
+                };
+                state.agent.items.push(ChatItem::User(prompt.clone()));
+                send_agent(state, AgentCommand::Prompt { text: prompt });
             }
             Task::none()
         }
@@ -2986,6 +3020,12 @@ fn view_main_workspace(
         col = col.push(sub_bar);
     }
 
+    let show_agent_action = state.vendor.mode == AppMode::Operator
+        || state.prefs.show_agent_in_customer_mode
+        || state.agent.key_configured
+        || !state.agent.key_draft.trim().is_empty()
+        || state.agent.open;
+
     let main_body: Element<'_, Message> = if matches!(node.connection, ConnectionState::Connecting)
     {
         view_connecting_card(node, pal)
@@ -2998,6 +3038,7 @@ fn view_main_workspace(
             state.vendor.active_vendor_profile(),
             &state.relay_status,
             layout.main_w < 740.0,
+            show_agent_action,
             pal,
         )
     } else {
@@ -3009,6 +3050,7 @@ fn view_main_workspace(
                 state.vendor.active_vendor_profile(),
                 &state.relay_status,
                 &state.search_query,
+                show_agent_action,
                 layout,
                 pal,
             ),
@@ -3672,6 +3714,7 @@ fn view_overview_tab<'a>(
     vendor_profile: Option<&'a crate::vendor::VendorProfile>,
     relay_status: &'a RelayTunnelStatus,
     query: &'a str,
+    show_agent_action: bool,
     layout: LayoutMetrics,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
@@ -3679,6 +3722,7 @@ fn view_overview_tab<'a>(
         &node.config.alias,
         &node.health,
         node.docker.available.then_some(&node.docker),
+        show_agent_action,
         pal,
     );
     let range_bar = view_history_range_bar(range, node.chart_samples_for(range).len(), pal);

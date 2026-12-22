@@ -95,6 +95,7 @@ pub fn view_simple_workspace<'a>(
     vendor_profile: Option<&'a VendorProfile>,
     relay_status: &'a RelayTunnelStatus,
     compact: bool,
+    show_agent_action: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let mut content = Column::new()
@@ -103,7 +104,12 @@ pub fn view_simple_workspace<'a>(
         .width(Length::Fill);
 
     // 1. Hero traffic-light health & quick-fix card
-    content = content.push(view_simple_health_hero(node, vendor_profile, pal));
+    content = content.push(view_simple_health_hero(
+        node,
+        vendor_profile,
+        show_agent_action,
+        pal,
+    ));
 
     // 2. Remote assistance status bar (customer always sees & controls vendor access)
     if let Some(profile) = vendor_profile {
@@ -167,6 +173,7 @@ pub fn view_simple_workspace<'a>(
 fn view_simple_health_hero<'a>(
     node: &'a NodeViewState,
     vendor_profile: Option<&'a VendorProfile>,
+    show_agent_action: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let accent = health_color(node.health.level, pal);
@@ -198,7 +205,7 @@ fn view_simple_health_hero<'a>(
         None => "生成求助诊断包".to_string(),
     };
 
-    let header_row = row![
+    let mut header_row = row![
         text("●").size(22).color(accent),
         column![
             text(big_title)
@@ -212,32 +219,51 @@ fn view_simple_health_hero<'a>(
         ]
         .spacing(3)
         .width(Length::Fill),
-        if node.health.level == HealthLevel::Critical {
-            primary_filled_button(
-                help_label,
-                Message::OpenHelpModal {
-                    alias: node.config.alias.clone(),
-                    focus_container: None,
-                    extra_log: None,
-                },
-                pal,
-                false,
-            )
-        } else {
-            ghost_border_button(
-                help_label,
-                Message::OpenHelpModal {
-                    alias: node.config.alias.clone(),
-                    focus_container: None,
-                    extra_log: None,
-                },
-                pal.primary,
-                pal,
-            )
-        },
     ]
-    .spacing(12)
+    .spacing(10)
     .align_y(Alignment::Center);
+
+    if show_agent_action && node.health.level != HealthLevel::Healthy {
+        header_row = header_row.push(ghost_border_button(
+            "✦ 让助手看看",
+            Message::AskAgentAboutIssue {
+                alias: node.config.alias.clone(),
+                issue_title: node.health.headline.clone(),
+                issue_detail: node
+                    .health
+                    .issues
+                    .first()
+                    .map(|i| i.detail.clone())
+                    .unwrap_or_default(),
+            },
+            pal.primary,
+            pal,
+        ));
+    }
+
+    header_row = header_row.push(if node.health.level == HealthLevel::Critical {
+        primary_filled_button(
+            help_label,
+            Message::OpenHelpModal {
+                alias: node.config.alias.clone(),
+                focus_container: None,
+                extra_log: None,
+            },
+            pal,
+            false,
+        )
+    } else {
+        ghost_border_button(
+            help_label,
+            Message::OpenHelpModal {
+                alias: node.config.alias.clone(),
+                focus_container: None,
+                extra_log: None,
+            },
+            pal.primary,
+            pal,
+        )
+    });
 
     let mut body = column![header_row].spacing(10).width(Length::Fill);
 
