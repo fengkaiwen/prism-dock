@@ -92,6 +92,7 @@ pub fn view_health_banner<'a>(
     alias: &'a str,
     health: &'a NodeHealthReport,
     docker: Option<&'a DockerSnapshot>,
+    show_agent_action: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let accent = health_color(health.level, pal);
@@ -117,6 +118,22 @@ pub fn view_health_banner<'a>(
             };
             head_row = head_row.push(tinted_pill(label, pal.warning, pal));
         }
+    }
+    if show_agent_action && health.level != HealthLevel::Healthy {
+        head_row = head_row.push(ghost_border_button(
+            "✦ 让助手看看",
+            Message::AskAgentAboutIssue {
+                alias: alias.to_string(),
+                issue_title: health.headline.clone(),
+                issue_detail: health
+                    .issues
+                    .first()
+                    .map(|i| i.detail.clone())
+                    .unwrap_or_default(),
+            },
+            pal.primary,
+            pal,
+        ));
     }
 
     let mut col = column![head_row].spacing(7);

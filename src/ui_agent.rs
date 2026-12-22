@@ -31,6 +31,7 @@ pub enum ChatItem {
         req: ConfirmRequest,
         decided: Option<bool>,
         armed: bool,
+        show_raw_cmd: bool,
     },
     Notice {
         text: String,
@@ -82,7 +83,12 @@ impl AgentPanelState {
             AgentEvent::ConfirmRequest(req) => {
                 self.open = true;
                 self.settings_open = false;
-                self.items.push(ChatItem::Confirm { req, decided: None, armed: false });
+                self.items.push(ChatItem::Confirm {
+                    req,
+                    decided: None,
+                    armed: false,
+                    show_raw_cmd: false,
+                });
             }
             AgentEvent::Notice { text, is_error } => self.items.push(ChatItem::Notice { text, is_error }),
             AgentEvent::Busy(b) => {
@@ -119,10 +125,20 @@ impl AgentPanelState {
         }
     }
 
+    pub fn toggle_confirm_raw_cmd(&mut self, request_id: u64) {
+        for it in self.items.iter_mut() {
+            if let ChatItem::Confirm { req, show_raw_cmd, .. } = it {
+                if req.request_id == request_id {
+                    *show_raw_cmd = !*show_raw_cmd;
+                }
+            }
+        }
+    }
+
     /// Returns `Some(approve)` when the decision should be sent to the runtime now.
     pub fn decide(&mut self, request_id: u64, approve: bool) -> Option<bool> {
         for it in self.items.iter_mut() {
-            if let ChatItem::Confirm { req, decided, armed } = it {
+            if let ChatItem::Confirm { req, decided, armed, .. } = it {
                 if req.request_id != request_id || decided.is_some() {
                     continue;
                 }
@@ -334,11 +350,7 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
         ]
         .into(),
         ChatItem::Assistant(t) => bubble(
-            text(t)
-                .size(12.5)
-                .color(pal.fg)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .into(),
+            view_markdown_content(t, pal),
             pal.subtle_row_bg,
             pal.border,
         ),
@@ -417,16 +429,169 @@ fn view_item<'a>(it: &'a ChatItem, pal: GlassPalette) -> Element<'a, Message> {
             }
             c.into()
         }
-        ChatItem::Confirm { req, decided, armed } => view_confirm(req, *decided, *armed, pal),
+        ChatItem::Confirm { req, decided, armed, show_raw_cmd } => {
+            view_confirm(req, *decided, *armed, *show_raw_cmd, pal)
+        }
     }
 }
 
-fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool, pal: GlassPalette) -> Element<'a, Message> {
+/// Lightweight Markdown renderer for assistant replies: fenced code blocks, headings, bullets,
+/// and inline `**bold**` cleanup so responses look crisp without raw syntax clutter.
+fn view_markdown_content<'a>(raw: &'a str, pal: GlassPalette) -> Element<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    let mut in_code = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut para_lines: Vec<String> = Vec::new();
+
+    let flush_para = |out: &mut Vec<Element<'a, Message>>, para: &mut Vec<String>| {
+        if !para.is_empty() {
+            let joined = para.join("\n");
+            para.clear();
+            out.push(
+                text(joined)
+                    .size(12.5)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_code {
+                in_code = false;
+                let code_text = code_lines.join("\n");
+                code_lines.clear();
+                children.push(
+                    container(
+                        text(code_text)
+                            .size(11)
+                            .font(MONO_FONT)
+                            .color(pal.fg)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(pal.code_bg)),
+                        border: Border {
+                            color: pal.border,
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into(),
+                );
+            } else {
+                flush_para(&mut children, &mut para_lines);
+                in_code = true;
+            }
+            continue;
+        }
+
+        if in_code {
+            code_lines.push(line);
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_para(&mut children, &mut para_lines);
+            continue;
+        }
+
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            flush_para(&mut children, &mut para_lines);
+            children.push(
+                text(strip_inline_md(h))
+                    .size(13.5)
+                    .color(pal.primary)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
+            continue;
+        }
+
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            flush_para(&mut children, &mut para_lines);
+            children.push(
+                row![
+                    text("•").size(12).color(pal.primary),
+                    text(strip_inline_md(item))
+                        .size(12.5)
+                        .color(pal.fg)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(6)
+                .into(),
+            );
+            continue;
+        }
+
+        para_lines.push(strip_inline_md(line));
+    }
+
+    if in_code && !code_lines.is_empty() {
+        let code_text = code_lines.join("\n");
+        children.push(
+            container(
+                text(code_text)
+                    .size(11)
+                    .font(MONO_FONT)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.code_bg)),
+                border: Border {
+                    color: pal.border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+        );
+    } else {
+        flush_para(&mut children, &mut para_lines);
+    }
+
+    Column::with_children(children)
+        .spacing(5)
+        .width(Length::Fill)
+        .into()
+}
+
+fn strip_inline_md(s: &str) -> String {
+    s.replace("**", "").replace("__", "")
+}
+
+fn view_confirm<'a>(
+    req: &'a ConfirmRequest,
+    decided: Option<bool>,
+    armed: bool,
+    show_raw_cmd: bool,
+    pal: GlassPalette,
+) -> Element<'a, Message> {
     let high = req.risk == RiskLevel::High;
     let accent = if high { pal.destructive } else { pal.warning };
     let mut c = column![
         row![
-            text(if high { "⚠ 高危操作需要确认" } else { "需要你的确认" })
+            text(if high { "⚠ 高危操作需二次确认" } else { "操作前请确认" })
                 .size(12.5)
                 .color(accent)
                 .width(Length::Fill)
@@ -436,37 +601,64 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
         .spacing(6)
         .align_y(Alignment::Center),
         text(&req.title)
-            .size(12)
+            .size(12.5)
             .color(pal.fg)
             .wrapping(text::Wrapping::WordOrGlyph),
-        container(
-            text(&req.command)
-                .size(11.5)
-                .font(MONO_FONT)
-                .color(pal.fg)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        )
-        .padding(8)
-        .width(Length::Fill)
-        .clip(true)
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(pal.code_bg)),
-            border: Border { color: with_alpha(accent, 0.5), width: 1.0, radius: 6.0.into() },
-            ..Default::default()
-        }),
     ]
     .spacing(6);
-    if !req.reason.is_empty() {
-        c = c.push(
-            text(format!("理由：{}", req.reason))
+
+    // Plain-Chinese effect / impact / reversible summary card
+    let mut plain_box = Column::new().spacing(4);
+    if !req.effect.is_empty() {
+        plain_box = plain_box.push(
+            text(format!("将要做什么：{}", req.effect))
+                .size(11.5)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    if !req.impact.is_empty() {
+        plain_box = plain_box.push(
+            text(format!("对业务影响：{}", req.impact))
                 .size(11.5)
                 .color(pal.fg_secondary)
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
+    if !req.reversible.is_empty() {
+        plain_box = plain_box.push(
+            text(format!("能否撤销：{}", req.reversible))
+                .size(11.5)
+                .color(pal.fg_secondary)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    if !req.reason.is_empty() && req.reason.trim() != req.effect.trim() {
+        plain_box = plain_box.push(
+            text(format!("助手理由：{}", req.reason))
+                .size(11.5)
+                .color(pal.fg_muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    c = c.push(
+        container(plain_box)
+            .padding([7, 9])
+            .width(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.subtle_row_bg)),
+                border: Border {
+                    color: pal.border,
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            }),
+    );
+
     if !req.risk_reasons.is_empty() {
         c = c.push(
-            text(format!("风险：{}", req.risk_reasons.join("；")))
+            text(format!("⚠ 风险提示：{}", req.risk_reasons.join("；")))
                 .size(11.5)
                 .color(pal.destructive)
                 .wrapping(text::Wrapping::WordOrGlyph),
@@ -480,11 +672,56 @@ fn view_confirm<'a>(req: &'a ConfirmRequest, decided: Option<bool>, armed: bool,
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
+
+    // Raw command folded by default (expandable for transparency)
+    c = c.push(
+        row![
+            ghost_border_button(
+                if show_raw_cmd {
+                    "收起底层命令 ▲"
+                } else {
+                    "查看底层命令 ▼"
+                },
+                Message::AgentToggleConfirmRawCmd(req.request_id),
+                pal.fg_muted,
+                pal,
+            ),
+            space::horizontal(),
+        ],
+    );
+    if show_raw_cmd {
+        c = c.push(
+            container(
+                text(&req.command)
+                    .size(11)
+                    .font(MONO_FONT)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .clip(true)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.code_bg)),
+                border: Border {
+                    color: with_alpha(accent, 0.5),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
     let footer: Element<'a, Message> = match decided {
         Some(true) => text("已批准执行").size(11.5).color(pal.success).into(),
         Some(false) => text("已拒绝 / 已失效").size(11.5).color(pal.fg_muted).into(),
         None => {
-            let run_label = if high && armed { "再次点击确认执行" } else { "执行" };
+            let run_label = if high && armed {
+                "⚠ 再次点击确认高危执行"
+            } else {
+                "确认执行"
+            };
             let run_btn = if high {
                 destructive_filled_button(run_label, Message::AgentConfirm(req.request_id, true), pal)
             } else {
@@ -571,6 +808,9 @@ mod tests {
             title: "t".into(),
             command: "c".into(),
             reason: String::new(),
+            effect: "会做什么".into(),
+            impact: "无影响".into(),
+            reversible: "可撤销".into(),
             risk,
             risk_reasons: vec![],
             extra: None,
