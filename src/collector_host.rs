@@ -8,9 +8,14 @@ use std::collections::HashMap;
 pub const FRAME_END_MARKER: &str = "<<<RSMON_FRAME_END>>>";
 
 /// Read-only POSIX shell streaming script executed over a single persistent SSH channel.
-/// Writes zero files on the remote server and avoids repeated SSH handshakes / auth.log noise.
+/// Writes zero files on the remote server and minimizes forks/bandwidth:
+/// - Sends static `META` only once (frame 0).
+/// - Reads all `/proc/*` files in a single `awk` process per 2s tick, filtering only needed fields.
+/// - Throttles `ss -tulnp` to every 12s (6 ticks) with a PID cgroup cache (reset every 60s).
+/// - Throttles `df` to every 20s and `failed_units`/`ssh_fail`/`reboot` to every 30s.
 pub const REMOTE_STREAM_SCRIPT: &str = r#"export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 tick=0
+seen_cg_pids=" "
 host_name=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)
 os_pretty=$( (. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME") || uname -sr 2>/dev/null || echo Linux )
 kern=$(uname -r 2>/dev/null || echo unknown)
@@ -29,21 +34,19 @@ else
 fi
 
 while :; do
-  printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
-  printf '===UPTIME===\n'
-  cat /proc/uptime 2>/dev/null
-  printf '===LOAD===\n'
-  cat /proc/loadavg 2>/dev/null
-  printf '===CPU===\n'
-  grep '^cpu' /proc/stat 2>/dev/null
-  printf '===MEM===\n'
-  cat /proc/meminfo 2>/dev/null
-  printf '===NET===\n'
-  cat /proc/net/dev 2>/dev/null
-  printf '===DISKIO===\n'
-  cat /proc/diskstats 2>/dev/null
-  printf '===OOM===\n'
-  grep -m1 '^oom_kill ' /proc/vmstat 2>/dev/null
+  if [ "$tick" -eq 0 ]; then
+    printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
+  fi
+  awk '
+    FNR==1 { f++ }
+    f==1 { print "===UPTIME==="; print; next }
+    f==2 { print "===LOAD==="; print; next }
+    f==3 { if (FNR==1) print "===CPU==="; if ($1 ~ /^cpu/) print; next }
+    f==4 { if (FNR==1) print "===MEM==="; if ($1 ~ /^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):$/) print; next }
+    f==5 { if (FNR==1) print "===NET==="; if (FNR>2 && $1 !~ /^(lo|veth|br-|docker|virbr|flannel|cni|cali|weave|kube)/) print; next }
+    f==6 { if (FNR==1) print "===DISKIO==="; if ($3 ~ /^(sd|vd|xvd|hd)[a-z]+$/ || $3 ~ /^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/) print; next }
+    f==7 { if ($1 == "oom_kill") { print "===OOM==="; print } }
+  ' /proc/uptime /proc/loadavg /proc/stat /proc/meminfo /proc/net/dev /proc/diskstats /proc/vmstat 2>/dev/null
   if [ $((tick % 10)) -eq 0 ]; then
     printf '===DF===\n'
     $to df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || $to df -PT -B1 2>/dev/null
@@ -62,17 +65,26 @@ while :; do
       $to journalctl -u ssh -u sshd --since "10 minutes ago" --no-pager -q 2>/dev/null | grep -cE 'Failed password|Invalid user|authentication failure' || true
     fi
   fi
-  printf '===SS===\n'
-  ss_out=$($to ss -H -tulnp 2>/dev/null)
-  printf '%s\n' "$ss_out"
-  printf '===CGROUP===\n'
-  pids=$(printf '%s\n' "$ss_out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
-  for p in $pids; do
-    if [ -r "/proc/$p/cgroup" ]; then
-      cg=$(tr '\n' ';' < "/proc/$p/cgroup" 2>/dev/null)
-      printf '%s|%s\n' "$p" "$cg"
+  if [ $((tick % 6)) -eq 0 ]; then
+    if [ $((tick % 30)) -eq 0 ]; then
+      seen_cg_pids=" "
     fi
-  done
+    printf '===SS===\n'
+    ss_out=$($to ss -H -tulnp 2>/dev/null)
+    printf '%s\n' "$ss_out"
+    printf '===CGROUP===\n'
+    pids=$(printf '%s\n' "$ss_out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+    for p in $pids; do
+      case "$seen_cg_pids" in
+        *" $p "*) continue ;;
+      esac
+      if [ -r "/proc/$p/cgroup" ]; then
+        cg=$(tr '\n' ';' < "/proc/$p/cgroup" 2>/dev/null)
+        printf '%s|%s\n' "$p" "$cg"
+        seen_cg_pids="${seen_cg_pids}${p} "
+      fi
+    done
+  fi
   case $gpu_mode in
   nvidia)
     printf '===GPU_NV===\n'
@@ -113,9 +125,10 @@ while :; do
 done
 "#;
 
-/// Lightweight 60-second patrol script for unselected servers in Operator Mode (100-200 servers).
-/// Skips `ss -tulnp`, cgroup PID walks, and GPU process lookups while keeping full health signals.
+/// Lightweight 60-second patrol script for unselected servers in Operator Mode (100-200 servers)
+/// and when the PrismDock window is hidden to tray.
 pub const REMOTE_LOWFREQ_SCRIPT: &str = r#"export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+tick=0
 host_name=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)
 os_pretty=$( (. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME") || uname -sr 2>/dev/null || echo Linux )
 kern=$(uname -r 2>/dev/null || echo unknown)
@@ -126,21 +139,19 @@ to=
 command -v timeout >/dev/null 2>&1 && to="timeout 3"
 
 while :; do
-  printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
-  printf '===UPTIME===\n'
-  cat /proc/uptime 2>/dev/null
-  printf '===LOAD===\n'
-  cat /proc/loadavg 2>/dev/null
-  printf '===CPU===\n'
-  grep '^cpu ' /proc/stat 2>/dev/null
-  printf '===MEM===\n'
-  cat /proc/meminfo 2>/dev/null
-  printf '===NET===\n'
-  cat /proc/net/dev 2>/dev/null
-  printf '===DISKIO===\n'
-  cat /proc/diskstats 2>/dev/null
-  printf '===OOM===\n'
-  grep -m1 '^oom_kill ' /proc/vmstat 2>/dev/null
+  if [ "$tick" -eq 0 ]; then
+    printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
+  fi
+  awk '
+    FNR==1 { f++ }
+    f==1 { print "===UPTIME==="; print; next }
+    f==2 { print "===LOAD==="; print; next }
+    f==3 { if (FNR==1) print "===CPU==="; if ($1 == "cpu") print; next }
+    f==4 { if (FNR==1) print "===MEM==="; if ($1 ~ /^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):$/) print; next }
+    f==5 { if (FNR==1) print "===NET==="; if (FNR>2 && $1 !~ /^(lo|veth|br-|docker|virbr|flannel|cni|cali|weave|kube)/) print; next }
+    f==6 { if (FNR==1) print "===DISKIO==="; if ($3 ~ /^(sd|vd|xvd|hd)[a-z]+$/ || $3 ~ /^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/) print; next }
+    f==7 { if ($1 == "oom_kill") { print "===OOM==="; print } }
+  ' /proc/uptime /proc/loadavg /proc/stat /proc/meminfo /proc/net/dev /proc/diskstats /proc/vmstat 2>/dev/null
   printf '===DF===\n'
   $to df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || $to df -PT -B1 2>/dev/null
   printf '===DFI===\n'
@@ -156,6 +167,7 @@ while :; do
     $to journalctl -u ssh -u sshd --since "10 minutes ago" --no-pager -q 2>/dev/null | grep -cE 'Failed password|Invalid user|authentication failure' || true
   fi
   printf '<<<RSMON_FRAME_END>>>\n'
+  tick=$((tick + 1))
   sleep 60 || exit 0
 done
 "#;
@@ -169,6 +181,7 @@ struct CpuTimes {
 /// Stateful stateful parser computing differential CPU%, Net B/s, and Disk IO B/s across frames.
 #[derive(Debug, Default)]
 pub struct HostStreamStatefulParser {
+    cached_sys_info: SystemInfo,
     prev_uptime_secs: Option<f64>,
     prev_cpu_total: Option<CpuTimes>,
     prev_cpu_cores: Vec<CpuTimes>,
@@ -176,6 +189,8 @@ pub struct HostStreamStatefulParser {
     prev_disk_sectors: HashMap<String, (u64, u64)>,
     cached_disks: Vec<DiskMountInfo>,
     cached_gpu_procs: Vec<GpuProcess>,
+    cached_pid_cgroups: HashMap<u32, (Option<String>, Option<String>)>,
+    cached_raw_sockets: Vec<RawHostListeningSocket>,
     prev_oom_kill: Option<u64>,
     cached_max_inode: Option<(String, f32)>,
     cached_failed_units: Vec<String>,
@@ -194,22 +209,22 @@ impl HostStreamStatefulParser {
     ) -> (SystemInfo, HostMetricsSample, Vec<RawHostListeningSocket>) {
         let sections = split_sections(raw_frame);
 
-        let mut sys_info = SystemInfo::default();
         if let Some(meta) = sections.get("META") {
             for line in meta.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k.trim() {
-                        "hostname" => sys_info.hostname = v.trim().to_string(),
-                        "os" => sys_info.os_name = v.trim().to_string(),
-                        "kernel" => sys_info.kernel = v.trim().to_string(),
-                        "arch" => sys_info.arch = v.trim().to_string(),
-                        "cpu_model" => sys_info.cpu_model = v.trim().to_string(),
-                        "cores" => sys_info.cpu_cores = v.trim().parse().unwrap_or(1),
+                        "hostname" => self.cached_sys_info.hostname = v.trim().to_string(),
+                        "os" => self.cached_sys_info.os_name = v.trim().to_string(),
+                        "kernel" => self.cached_sys_info.kernel = v.trim().to_string(),
+                        "arch" => self.cached_sys_info.arch = v.trim().to_string(),
+                        "cpu_model" => self.cached_sys_info.cpu_model = v.trim().to_string(),
+                        "cores" => self.cached_sys_info.cpu_cores = v.trim().parse().unwrap_or(1),
                         _ => {}
                     }
                 }
             }
         }
+        let mut sys_info = self.cached_sys_info.clone();
 
         // Parse monotonic remote uptime
         let mut remote_uptime_f = 0.0_f64;
@@ -493,25 +508,31 @@ impl HostStreamStatefulParser {
             sample.gpu_processes = procs;
         }
 
-        // Parse cgroup map for PIDs
-        let mut pid_cgroups: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
+        // Incremental PID -> cgroup cache (remote script only sends newly seen PIDs every 12s)
         if let Some(cg_sec) = sections.get("CGROUP") {
             for line in cg_sec.lines() {
                 if let Some((pid_str, cg_raw)) = line.split_once('|') {
                     if let Ok(pid) = pid_str.trim().parse::<u32>() {
                         let cid = extract_container_id_from_cgroup(cg_raw);
                         let unit = extract_systemd_unit_from_cgroup(cg_raw);
-                        pid_cgroups.insert(pid, (cid, unit));
+                        self.cached_pid_cgroups.insert(pid, (cid, unit));
                     }
                 }
             }
         }
 
-        // Parse `ss -H -tulnp`
-        let raw_sockets = sections
-            .get("SS")
-            .map(|ss| parse_ss_listening(ss, &pid_cgroups))
-            .unwrap_or_default();
+        // Parse `ss -H -tulnp` when present (every 12s); reuse cached sockets on intermediate ticks
+        let raw_sockets = if let Some(ss) = sections.get("SS") {
+            let parsed = parse_ss_listening(ss, &self.cached_pid_cgroups);
+            // Retain only PIDs still active in current `ss` snapshot to keep cache bounded
+            let live_pids: std::collections::HashSet<u32> =
+                parsed.iter().filter_map(|s| s.pid).collect();
+            self.cached_pid_cgroups.retain(|p, _| live_pids.contains(p));
+            self.cached_raw_sockets = parsed.clone();
+            parsed
+        } else {
+            self.cached_raw_sockets.clone()
+        };
 
         (sys_info, sample, raw_sockets)
     }
@@ -1027,5 +1048,44 @@ tcp   LISTEN 0      128             [::]:22            [::]:*    users:(("sshd",
         assert_eq!(parsed[2].port, 9000);
         assert_eq!(parsed[3].port, 22);
         assert_eq!(parsed[3].systemd_unit.as_deref(), Some("sshd.service"));
+    }
+
+    #[test]
+    fn test_meta_and_sockets_cached_across_lightweight_frames() {
+        let mut parser = HostStreamStatefulParser::new();
+        let f0 = "\
+===META===
+hostname=prod-01
+os=Ubuntu 24.04
+kernel=6.8.0
+arch=x86_64
+cpu_model=Xeon
+cores=4
+===UPTIME===
+1000.0 500.0
+===SS===
+tcp LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=1234,fd=6))
+===CGROUP===
+1234|0::/system.slice/nginx.service
+";
+        let (sys0, _m0, socks0) = parser.parse_frame(f0);
+        assert_eq!(sys0.hostname, "prod-01");
+        assert_eq!(sys0.cpu_cores, 4);
+        assert_eq!(socks0.len(), 1);
+        assert_eq!(socks0[0].systemd_unit.as_deref(), Some("nginx.service"));
+
+        // Frame 1 omits META, SS, and CGROUP -> parser preserves cached sys_info & sockets!
+        let f1 = "\
+===UPTIME===
+1002.0 502.0
+===LOAD===
+0.10 0.20 0.30 1/100 999
+";
+        let (sys1, _m1, socks1) = parser.parse_frame(f1);
+        assert_eq!(sys1.hostname, "prod-01");
+        assert_eq!(sys1.os_name, "Ubuntu 24.04");
+        assert_eq!(sys1.uptime_secs, 1002);
+        assert_eq!(socks1.len(), 1);
+        assert_eq!(socks1[0].port, 80);
     }
 }
