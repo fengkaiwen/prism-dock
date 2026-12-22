@@ -570,9 +570,31 @@ impl AlertChannelKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodePollingMode {
+    #[default]
+    Realtime,
+    /// Lightweight 60s health patrol used for unselected nodes in Operator Mode (~100-200 servers).
+    LowFreq,
+}
+
+impl NodePollingMode {
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            NodePollingMode::Realtime => "实时采集 (2s)",
+            NodePollingMode::LowFreq => "低频巡检 (60s)",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ReloadSshConfig,
+    /// Tells the fleet scheduler which server is currently selected (Operator Mode gives Realtime
+    /// to the active node and 60s LowFreq patrol to background nodes).
+    SetActiveNode {
+        alias: Option<String>,
+    },
     ReconnectNode {
         alias: String,
     },
@@ -601,6 +623,22 @@ pub enum BackendCommand {
     RequestNodeHistory {
         alias: String,
         range: HistoryRange,
+    },
+    SaveOperatorProfile(crate::vendor::OperatorProfile),
+    ExitOperatorMode,
+    ApplyCustomerBinding(crate::vendor::CustomerBinding),
+    ClearCustomerBinding,
+    SaveCustomerRegistry(crate::vendor::CustomerRegistry),
+    ToggleRemoteAssist {
+        alias: String,
+        enable: bool,
+    },
+    #[allow(dead_code)]
+    RefreshRemoteAssistStatus {
+        alias: String,
+    },
+    FetchRemoteAssistAudit {
+        alias: String,
     },
     Shutdown,
     Agent(crate::agent::runtime::AgentCommand),
@@ -640,6 +678,21 @@ pub enum BackendEvent {
         ok: bool,
         message: String,
     },
+    VendorStateUpdated(crate::vendor::VendorRuntimeState),
+    NodePollingModeChanged {
+        alias: String,
+        mode: NodePollingMode,
+    },
+    RemoteAssistStatusUpdated {
+        alias: String,
+        status: crate::remote_assist::AssistStatus,
+    },
+    RemoteAssistActionFinished {
+        alias: String,
+        ok: bool,
+        message: String,
+    },
+    RemoteAssistAuditLoaded(crate::remote_assist::RemoteAssistAuditView),
     ContainerLogBatch {
         alias: String,
         container_id: String,

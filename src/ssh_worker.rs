@@ -2,14 +2,20 @@ use crate::agent::runtime::{spawn_agent_runtime, AgentDeps, SessionEntry, Shared
 use crate::agent::snapshot::SharedSnapshots;
 use crate::alerts::{dispatch_notification, send_test_notification, AlertManager, AlertSettings};
 use crate::collector_docker::{
-    poll_docker_snapshot, stream_container_logs_task, DockerCollectorState,
+    poll_docker_lowfreq, poll_docker_snapshot, stream_container_logs_task, DockerCollectorState,
 };
-use crate::collector_host::{HostStreamStatefulParser, FRAME_END_MARKER, REMOTE_STREAM_SCRIPT};
+use crate::collector_host::{
+    HostStreamStatefulParser, FRAME_END_MARKER, REMOTE_LOWFREQ_SCRIPT, REMOTE_STREAM_SCRIPT,
+};
 use crate::correlator::correlate_topology;
 use crate::health::{evaluate_node_health, HealthEvalInput};
 use crate::model::{
     BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, HealthLevel, HistoryRange,
-    NodeHealthReport, ServerConfig, SshHop, SshRoute,
+    NodeHealthReport, NodePollingMode, ServerConfig, SshHop, SshRoute,
+};
+use crate::remote_assist::{
+    check_remote_assist_status, enable_remote_assist, fetch_remote_assist_audit,
+    revoke_remote_assist, AssistStatus,
 };
 use crate::ssh_config::{discover_servers_from_default, user_home_dir};
 pub(crate) use crate::ssh_host_key::SshClientHandler;
@@ -20,6 +26,7 @@ use crate::ssh_host_key::{
 use crate::ssh_manage::{execute_server_deletion, provision_new_server_pipeline};
 use crate::storage::HistoryStore;
 use crate::tray::{PlatformTrayHandle, TrayNodeSummary};
+use crate::vendor::{AppMode, CustomerBinding, OperatorProfile, VendorRuntimeState};
 use bollard::Docker;
 use chrono::Local;
 use futures::channel::mpsc as futures_mpsc;
@@ -34,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch, RwLock};
 
 type SharedDockerClients = Arc<RwLock<HashMap<String, Docker>>>;
 type SharedTrayStats = Arc<RwLock<HashMap<String, TrayNodeSummary>>>;
+type SharedVendorState = Arc<RwLock<VendorRuntimeState>>;
 
 /// TCP + SSH banner timeout for the last (or only) candidate route of a node, and per tunneled hop.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -46,6 +54,7 @@ const PREFERRED_ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 struct NodeTask {
     abort: tokio::task::AbortHandle,
     wake: watch::Sender<u64>,
+    polling_mode: watch::Sender<NodePollingMode>,
     cfg: ServerConfig,
 }
 
@@ -95,6 +104,8 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             Arc::new(tokio::sync::Mutex::new(HistoryStore::open_default()));
         let alert_settings: Arc<RwLock<AlertSettings>> =
             Arc::new(RwLock::new(AlertSettings::load()));
+        let vendor_state: SharedVendorState =
+            Arc::new(RwLock::new(VendorRuntimeState::load_from_disk()));
         let (reeval_tx, reeval_rx) = watch::channel(0u64);
         let headless_verify = std::env::args().any(|a| a == "--verify-once");
 
@@ -134,6 +145,8 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
         {
             let cfg = alert_settings.read().await.clone();
             let _ = event_tx.send(BackendEvent::AlertSettingsLoaded(cfg)).await;
+            let vs = vendor_state.read().await.clone();
+            let _ = event_tx.send(BackendEvent::VendorStateUpdated(vs)).await;
             let now = Local::now().timestamp();
             let recent = history.lock().await.recent_events(now - 86_400, 120);
             let _ = event_tx
@@ -145,6 +158,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
         let docker_clients: SharedDockerClients = Arc::new(RwLock::new(HashMap::new()));
 
         let mut node_tasks: HashMap<String, NodeTask> = HashMap::new();
+        let mut active_alias: Option<String> = None;
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
 
         let ssh_config_path = user_home_dir().join(".ssh").join("config");
@@ -157,6 +171,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             &tray_stats,
             &tray_handle,
             &sessions,
+            &vendor_state,
+            active_alias.as_deref(),
+            headless_verify,
         )
         .await;
 
@@ -199,6 +216,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                             &tray_stats,
                             &tray_handle,
                             &sessions,
+                            &vendor_state,
+                            active_alias.as_deref(),
+                            headless_verify,
                         )
                         .await;
                     }
@@ -218,6 +238,19 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &tray_stats,
                         &tray_handle,
                         &sessions,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        headless_verify,
+                    )
+                    .await;
+                }
+                BackendCommand::SetActiveNode { alias } => {
+                    active_alias = alias;
+                    apply_fleet_polling_modes(
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        headless_verify,
                     )
                     .await;
                 }
@@ -345,6 +378,9 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &tray_stats,
                         &tray_handle,
                         &sessions,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        headless_verify,
                     )
                     .await;
                 }
@@ -395,6 +431,209 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                             samples,
                         })
                         .await;
+                }
+                BackendCommand::SaveOperatorProfile(op) => {
+                    if let Err(e) = op.save() {
+                        tracing::warn!("保存运维模式配置失败: {}", e);
+                    }
+                    let fresh = VendorRuntimeState::load_from_disk();
+                    *vendor_state.write().await = fresh.clone();
+                    let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                    apply_fleet_polling_modes(
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        headless_verify,
+                    )
+                    .await;
+                    refresh_all_assist_statuses(&sessions, &vendor_state, &event_tx).await;
+                }
+                BackendCommand::ExitOperatorMode => {
+                    if let Err(e) = OperatorProfile::remove() {
+                        tracing::warn!("退出运维模式失败: {}", e);
+                    }
+                    let fresh = VendorRuntimeState::load_from_disk();
+                    *vendor_state.write().await = fresh.clone();
+                    let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                    apply_fleet_polling_modes(
+                        &node_tasks,
+                        &vendor_state,
+                        active_alias.as_deref(),
+                        headless_verify,
+                    )
+                    .await;
+                }
+                BackendCommand::ApplyCustomerBinding(binding) => {
+                    if let Err(e) = binding.save() {
+                        tracing::warn!("保存服务商绑定失败: {}", e);
+                    }
+                    let fresh = VendorRuntimeState::load_from_disk();
+                    *vendor_state.write().await = fresh.clone();
+                    let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                    refresh_all_assist_statuses(&sessions, &vendor_state, &event_tx).await;
+                }
+                BackendCommand::ClearCustomerBinding => {
+                    if let Err(e) = CustomerBinding::clear() {
+                        tracing::warn!("解除服务商绑定失败: {}", e);
+                    }
+                    let fresh = VendorRuntimeState::load_from_disk();
+                    *vendor_state.write().await = fresh.clone();
+                    let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                }
+                BackendCommand::SaveCustomerRegistry(reg) => {
+                    if let Err(e) = reg.save() {
+                        tracing::warn!("保存客户档案失败: {}", e);
+                    }
+                    let fresh = VendorRuntimeState::load_from_disk();
+                    *vendor_state.write().await = fresh.clone();
+                    let _ = event_tx.send(BackendEvent::VendorStateUpdated(fresh)).await;
+                }
+                BackendCommand::ToggleRemoteAssist { alias, enable } => {
+                    let sess_opt = sessions.read().await.get(&alias).cloned();
+                    let prof_opt = vendor_state.read().await.active_vendor_profile().cloned();
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let Some(entry) = sess_opt else {
+                            let _ = tx
+                                .send(BackendEvent::RemoteAssistActionFinished {
+                                    alias,
+                                    ok: false,
+                                    message: "服务器当前未在线，无法修改远程协助授权".into(),
+                                })
+                                .await;
+                            return;
+                        };
+                        let Some(profile) = prof_opt else {
+                            let _ = tx
+                                .send(BackendEvent::RemoteAssistActionFinished {
+                                    alias,
+                                    ok: false,
+                                    message: "尚未绑定服务商或配置服务商公钥".into(),
+                                })
+                                .await;
+                            return;
+                        };
+                        let res = if enable {
+                            enable_remote_assist(entry.handle.as_ref(), &profile).await
+                        } else {
+                            revoke_remote_assist(entry.handle.as_ref(), &profile.vendor_id).await
+                        };
+                        match res {
+                            Ok(()) => {
+                                let st = if enable {
+                                    AssistStatus::Enabled
+                                } else {
+                                    AssistStatus::Disabled
+                                };
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistStatusUpdated {
+                                        alias: alias.clone(),
+                                        status: st,
+                                    })
+                                    .await;
+                                let msg = if enable {
+                                    format!(
+                                        "已为 `{}` 开启服务商（{}）远程协助授权",
+                                        alias, profile.vendor_name
+                                    )
+                                } else {
+                                    format!(
+                                        "已关闭 `{}` 的远程协助授权并移除服务商公钥，服务商立即失去登录权限",
+                                        alias
+                                    )
+                                };
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistActionFinished {
+                                        alias,
+                                        ok: true,
+                                        message: msg,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistActionFinished {
+                                        alias,
+                                        ok: false,
+                                        message: e,
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                BackendCommand::RefreshRemoteAssistStatus { alias } => {
+                    let sess_opt = sessions.read().await.get(&alias).cloned();
+                    let prof_opt = vendor_state.read().await.active_vendor_profile().cloned();
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        if let (Some(entry), Some(profile)) = (sess_opt, prof_opt) {
+                            let status = match check_remote_assist_status(
+                                entry.handle.as_ref(),
+                                &profile.vendor_id,
+                            )
+                            .await
+                            {
+                                Ok(true) => AssistStatus::Enabled,
+                                Ok(false) => AssistStatus::Disabled,
+                                Err(e) => AssistStatus::Error(e),
+                            };
+                            let _ = tx
+                                .send(BackendEvent::RemoteAssistStatusUpdated { alias, status })
+                                .await;
+                        }
+                    });
+                }
+                BackendCommand::FetchRemoteAssistAudit { alias } => {
+                    let sess_opt = sessions.read().await.get(&alias).cloned();
+                    let prof_opt = vendor_state.read().await.active_vendor_profile().cloned();
+                    let mut tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let Some(entry) = sess_opt else {
+                            let _ = tx
+                                .send(BackendEvent::RemoteAssistActionFinished {
+                                    alias,
+                                    ok: false,
+                                    message: "服务器当前未在线，无法读取操作记录".into(),
+                                })
+                                .await;
+                            return;
+                        };
+                        let Some(profile) = prof_opt else {
+                            let _ = tx
+                                .send(BackendEvent::RemoteAssistActionFinished {
+                                    alias,
+                                    ok: false,
+                                    message: "尚未绑定服务商".into(),
+                                })
+                                .await;
+                            return;
+                        };
+                        match fetch_remote_assist_audit(&alias, entry.handle.as_ref(), &profile)
+                            .await
+                        {
+                            Ok(view) => {
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistStatusUpdated {
+                                        alias: alias.clone(),
+                                        status: view.status.clone(),
+                                    })
+                                    .await;
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistAuditLoaded(view))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(BackendEvent::RemoteAssistActionFinished {
+                                        alias,
+                                        ok: false,
+                                        message: format!("读取服务商操作记录失败: {}", e),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
                 }
                 BackendCommand::Shutdown => {
                     if let Some(prev) = active_log_abort.take() {
@@ -733,6 +972,76 @@ async fn forward_and_snapshot(
     }
 }
 
+async fn desired_polling_mode(
+    alias: &str,
+    vendor_state: &SharedVendorState,
+    active_alias: Option<&str>,
+    headless_verify: bool,
+) -> NodePollingMode {
+    if headless_verify {
+        return NodePollingMode::Realtime;
+    }
+    let vs = vendor_state.read().await;
+    let use_fleet_lowfreq = vs.mode == AppMode::Operator
+        && vs
+            .operator
+            .as_ref()
+            .map(|o| o.low_freq_polling_enabled)
+            .unwrap_or(true);
+    if !use_fleet_lowfreq {
+        return NodePollingMode::Realtime;
+    }
+    if active_alias == Some(alias) {
+        NodePollingMode::Realtime
+    } else {
+        NodePollingMode::LowFreq
+    }
+}
+
+async fn apply_fleet_polling_modes(
+    node_tasks: &HashMap<String, NodeTask>,
+    vendor_state: &SharedVendorState,
+    active_alias: Option<&str>,
+    headless_verify: bool,
+) {
+    for (alias, task) in node_tasks {
+        let target = desired_polling_mode(alias, vendor_state, active_alias, headless_verify).await;
+        if *task.polling_mode.borrow() != target {
+            let _ = task.polling_mode.send(target);
+        }
+    }
+}
+
+async fn refresh_all_assist_statuses(
+    sessions: &SharedSessions,
+    vendor_state: &SharedVendorState,
+    event_tx: &futures_mpsc::Sender<BackendEvent>,
+) {
+    let Some(profile) = vendor_state.read().await.active_vendor_profile().cloned() else {
+        return;
+    };
+    let entries: Vec<(String, SessionEntry)> = sessions
+        .read()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (alias, entry) in entries {
+        let mut tx = event_tx.clone();
+        let vid = profile.vendor_id.clone();
+        tokio::spawn(async move {
+            let status = match check_remote_assist_status(entry.handle.as_ref(), &vid).await {
+                Ok(true) => AssistStatus::Enabled,
+                Ok(false) => AssistStatus::Disabled,
+                Err(e) => AssistStatus::Error(e),
+            };
+            let _ = tx
+                .send(BackendEvent::RemoteAssistStatusUpdated { alias, status })
+                .await;
+        });
+    }
+}
+
 async fn sync_nodes_incremental(
     node_tasks: &mut HashMap<String, NodeTask>,
     event_tx: &futures_mpsc::Sender<BackendEvent>,
@@ -740,6 +1049,9 @@ async fn sync_nodes_incremental(
     tray_stats: &SharedTrayStats,
     tray_handle: &PlatformTrayHandle,
     sessions: &SharedSessions,
+    vendor_state: &SharedVendorState,
+    active_alias: Option<&str>,
+    headless_verify: bool,
 ) {
     let servers = discover_servers_from_default();
     let active_aliases: HashSet<String> = servers.iter().map(|s| s.alias.clone()).collect();
@@ -790,19 +1102,24 @@ async fn sync_nodes_incremental(
             );
         }
         let (wake_tx, wake_rx) = watch::channel(0u64);
+        let init_mode =
+            desired_polling_mode(&alias, vendor_state, active_alias, headless_verify).await;
+        let (mode_tx, mode_rx) = watch::channel(init_mode);
         let tx_clone = event_tx.clone();
         let dc_clone = docker_clients.clone();
         let ts_clone = tray_stats.clone();
         let sess_clone = sessions.clone();
+        let vs_clone = vendor_state.clone();
         let task_cfg = server.clone();
         let join = tokio::spawn(run_node_supervisor(
-            server, tx_clone, dc_clone, ts_clone, sess_clone, wake_rx,
+            server, tx_clone, dc_clone, ts_clone, sess_clone, vs_clone, wake_rx, mode_rx,
         ));
         node_tasks.insert(
             alias,
             NodeTask {
                 abort: join.abort_handle(),
                 wake: wake_tx,
+                polling_mode: mode_tx,
                 cfg: task_cfg,
             },
         );
@@ -823,7 +1140,9 @@ async fn run_node_supervisor(
     docker_clients: SharedDockerClients,
     tray_stats: SharedTrayStats,
     sessions: SharedSessions,
+    vendor_state: SharedVendorState,
     mut wake_rx: watch::Receiver<u64>,
+    mut mode_rx: watch::Receiver<NodePollingMode>,
 ) {
     let mut backoff_secs = 2_u64;
     // Already-authenticated link handed over by the preferred-route probe (no reconnect gap).
@@ -882,6 +1201,32 @@ async fn run_node_supervisor(
                         user: cfg.user.clone(),
                     },
                 );
+
+                // Best-effort check of vendor remote-assistance authorization once connected.
+                if let Some(profile) = vendor_state.read().await.active_vendor_profile().cloned() {
+                    let sess_c = session.clone();
+                    let alias_c = cfg.alias.clone();
+                    let mut tx_c = event_tx.clone();
+                    tokio::spawn(async move {
+                        let status = match check_remote_assist_status(
+                            sess_c.as_ref(),
+                            &profile.vendor_id,
+                        )
+                        .await
+                        {
+                            Ok(true) => AssistStatus::Enabled,
+                            Ok(false) => AssistStatus::Disabled,
+                            Err(e) => AssistStatus::Error(e),
+                        };
+                        let _ = tx_c
+                            .send(BackendEvent::RemoteAssistStatusUpdated {
+                                alias: alias_c,
+                                status,
+                            })
+                            .await;
+                    });
+                }
+
                 let exit = run_connected_node_session(
                     &cfg,
                     session,
@@ -890,6 +1235,7 @@ async fn run_node_supervisor(
                     &docker_clients,
                     &tray_stats,
                     &mut wake_rx,
+                    &mut mode_rx,
                 )
                 .await;
                 sessions.write().await.remove(&cfg.alias);
@@ -1509,15 +1855,8 @@ async fn run_connected_node_session(
     docker_clients: &SharedDockerClients,
     tray_stats: &SharedTrayStats,
     wake_rx: &mut watch::Receiver<u64>,
+    mode_rx: &mut watch::Receiver<NodePollingMode>,
 ) -> SessionExit {
-    let host_channel = match session.channel_open_session().await {
-        Ok(ch) => ch,
-        Err(e) => return SessionExit::Lost(format!("打开采集通道失败: {}", e)),
-    };
-    if let Err(e) = host_channel.exec(true, REMOTE_STREAM_SCRIPT).await {
-        return SessionExit::Lost(format!("启动远端只读采集流失败: {}", e));
-    }
-
     // On a fallback route, periodically retry the preferred routes; a successful probe hands over
     // its authenticated link so the switch has no offline gap.
     let (probe_tx, mut probe_rx) = oneshot::channel::<SshLink>();
@@ -1540,7 +1879,6 @@ async fn run_connected_node_session(
         AbortOnDrop(join.abort_handle())
     });
 
-    let mut host_reader = BufReader::new(host_channel.into_stream());
     let tunnel = LocalDockerTunnel::start(&cfg.alias, session.clone()).await;
 
     let shared_sockets = Arc::new(RwLock::new(Vec::new()));
@@ -1549,6 +1887,7 @@ async fn run_connected_node_session(
     let dc_map_clone = docker_clients.clone();
     let sockets_for_docker = shared_sockets.clone();
     let endpoint_opt = tunnel.as_ref().map(|t| t.endpoint.clone());
+    let mut docker_mode_rx = mode_rx.clone();
 
     let docker_task_join = tokio::spawn(async move {
         let Some(endpoint) = endpoint_opt else {
@@ -1593,13 +1932,16 @@ async fn run_connected_node_session(
         };
 
         let mut docker_state = DockerCollectorState::default();
-        let mut docker_tick = tokio::time::interval(Duration::from_millis(2500));
-        docker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            docker_tick.tick().await;
+            let mode = *docker_mode_rx.borrow_and_update();
             if let Some(ref docker) = docker_client {
-                let (raw_snap, pids_map) = poll_docker_snapshot(docker, &mut docker_state).await;
+                let (raw_snap, pids_map) = match mode {
+                    NodePollingMode::Realtime => {
+                        poll_docker_snapshot(docker, &mut docker_state).await
+                    }
+                    NodePollingMode::LowFreq => poll_docker_lowfreq(docker, &mut docker_state).await,
+                };
                 let host_socks = sockets_for_docker.read().await.clone();
                 let topo = correlate_topology(&raw_snap.containers, &pids_map, &host_socks);
                 let mut enriched = raw_snap;
@@ -1626,84 +1968,136 @@ async fn run_connected_node_session(
                 }
                 docker_state.tick_count = docker_state.tick_count.wrapping_add(1);
             }
+
+            let delay = match mode {
+                NodePollingMode::Realtime => Duration::from_millis(2500),
+                NodePollingMode::LowFreq => Duration::from_secs(60),
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                res = docker_mode_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     });
     let _docker_guard = AbortOnDrop(docker_task_join.abort_handle());
 
     let mut host_parser = HostStreamStatefulParser::new();
-    let mut frame_buf = String::with_capacity(16 * 1024);
-    let mut line_buf = String::with_capacity(1024);
 
-    let exit_res = loop {
-        tokio::select! {
-            read_res = tokio::time::timeout(Duration::from_secs(35), host_reader.read_line(&mut line_buf)) => {
-                match read_res {
-                    Ok(Ok(0)) => break SessionExit::Lost("远端 SSH 采集流已关闭".to_string()),
-                    Ok(Ok(_)) => {
-                        if line_buf.trim() == FRAME_END_MARKER {
-                            let (sys_info, metrics, raw_sockets) = host_parser.parse_frame(&frame_buf);
-                            frame_buf.clear();
-                            *shared_sockets.write().await = raw_sockets.clone();
+    // Outer loop allows seamlessly switching between Realtime (2s) and LowFreq (60s) host scripts
+    // on the same SSH session without dropping the connection or jump tunnel.
+    let exit_res = 'mode_loop: loop {
+        let mode = *mode_rx.borrow_and_update();
+        let _ = event_tx
+            .send(BackendEvent::NodePollingModeChanged {
+                alias: cfg.alias.clone(),
+                mode,
+            })
+            .await;
 
-                            {
-                                let mut guard = tray_stats.write().await;
-                                let prev_level = guard
-                                    .get(&cfg.alias)
-                                    .map(|e| e.level)
-                                    .unwrap_or(HealthLevel::Healthy);
-                                let summary = if prev_level == HealthLevel::Healthy {
-                                    format!(
-                                        "CPU {:.0}% · RAM {:.0}%",
-                                        metrics.cpu_total_pct,
-                                        metrics.mem_pct()
-                                    )
-                                } else {
-                                    guard
+        let script = match mode {
+            NodePollingMode::Realtime => REMOTE_STREAM_SCRIPT,
+            NodePollingMode::LowFreq => REMOTE_LOWFREQ_SCRIPT,
+        };
+        let read_timeout = match mode {
+            NodePollingMode::Realtime => Duration::from_secs(35),
+            NodePollingMode::LowFreq => Duration::from_secs(95),
+        };
+
+        let host_channel = match session.channel_open_session().await {
+            Ok(ch) => ch,
+            Err(e) => break 'mode_loop SessionExit::Lost(format!("打开采集通道失败: {}", e)),
+        };
+        if let Err(e) = host_channel.exec(true, script).await {
+            break 'mode_loop SessionExit::Lost(format!("启动远端只读采集流失败: {}", e));
+        }
+
+        let mut host_reader = BufReader::new(host_channel.into_stream());
+        let mut frame_buf = String::with_capacity(16 * 1024);
+        let mut line_buf = String::with_capacity(1024);
+
+        loop {
+            tokio::select! {
+                read_res = tokio::time::timeout(read_timeout, host_reader.read_line(&mut line_buf)) => {
+                    match read_res {
+                        Ok(Ok(0)) => break 'mode_loop SessionExit::Lost("远端 SSH 采集流已关闭".to_string()),
+                        Ok(Ok(_)) => {
+                            if line_buf.trim() == FRAME_END_MARKER {
+                                let (sys_info, metrics, raw_sockets) = host_parser.parse_frame(&frame_buf);
+                                frame_buf.clear();
+                                *shared_sockets.write().await = raw_sockets.clone();
+
+                                {
+                                    let mut guard = tray_stats.write().await;
+                                    let prev_level = guard
                                         .get(&cfg.alias)
-                                        .map(|e| e.summary.clone())
-                                        .unwrap_or_else(|| {
-                                            format!(
-                                                "CPU {:.0}% · RAM {:.0}%",
-                                                metrics.cpu_total_pct,
-                                                metrics.mem_pct()
-                                            )
-                                        })
-                                };
-                                guard.insert(
-                                    cfg.alias.clone(),
-                                    TrayNodeSummary {
-                                        alias: cfg.alias.clone(),
-                                        online: true,
-                                        level: prev_level,
-                                        summary,
-                                    },
-                                );
-                            }
+                                        .map(|e| e.level)
+                                        .unwrap_or(HealthLevel::Healthy);
+                                    let summary = if prev_level == HealthLevel::Healthy {
+                                        format!(
+                                            "CPU {:.0}% · RAM {:.0}%",
+                                            metrics.cpu_total_pct,
+                                            metrics.mem_pct()
+                                        )
+                                    } else {
+                                        guard
+                                            .get(&cfg.alias)
+                                            .map(|e| e.summary.clone())
+                                            .unwrap_or_else(|| {
+                                                format!(
+                                                    "CPU {:.0}% · RAM {:.0}%",
+                                                    metrics.cpu_total_pct,
+                                                    metrics.mem_pct()
+                                                )
+                                            })
+                                    };
+                                    guard.insert(
+                                        cfg.alias.clone(),
+                                        TrayNodeSummary {
+                                            alias: cfg.alias.clone(),
+                                            online: true,
+                                            level: prev_level,
+                                            summary,
+                                        },
+                                    );
+                                }
 
-                            let _ = event_tx
-                                .send(BackendEvent::NodeHostUpdated {
-                                    alias: cfg.alias.clone(),
-                                    sys_info,
-                                    metrics,
-                                    raw_sockets,
-                                })
-                                .await;
-                        } else {
-                            frame_buf.push_str(&line_buf);
+                                let _ = event_tx
+                                    .send(BackendEvent::NodeHostUpdated {
+                                        alias: cfg.alias.clone(),
+                                        sys_info,
+                                        metrics,
+                                        raw_sockets,
+                                    })
+                                    .await;
+                            } else {
+                                frame_buf.push_str(&line_buf);
+                            }
+                            line_buf.clear();
                         }
-                        line_buf.clear();
+                        Ok(Err(e)) => break 'mode_loop SessionExit::Lost(format!("读取 SSH 流出错: {}", e)),
+                        Err(_) => break 'mode_loop SessionExit::Lost(format!("远端采集流心跳超时 ({}s)", read_timeout.as_secs())),
                     }
-                    Ok(Err(e)) => break SessionExit::Lost(format!("读取 SSH 流出错: {}", e)),
-                    Err(_) => break SessionExit::Lost("远端采集流心跳超时 (35s)".to_string()),
                 }
-            }
-            _ = wake_rx.changed() => {
-                break SessionExit::Lost("手动触发重新连接".to_string());
-            }
-            probe = &mut probe_rx, if probe_pending => {
-                match probe {
-                    Ok(link) => break SessionExit::Switch(link),
-                    Err(_) => probe_pending = false,
+                res = mode_rx.changed() => {
+                    if res.is_err() {
+                        break 'mode_loop SessionExit::Lost("节点调度通道已关闭".to_string());
+                    }
+                    let next_mode = *mode_rx.borrow();
+                    tracing::info!("节点 `{}` 切换采集模式: {}", cfg.alias, next_mode.label_cn());
+                    continue 'mode_loop;
+                }
+                _ = wake_rx.changed() => {
+                    break 'mode_loop SessionExit::Lost("手动触发重新连接".to_string());
+                }
+                probe = &mut probe_rx, if probe_pending => {
+                    match probe {
+                        Ok(link) => break 'mode_loop SessionExit::Switch(link),
+                        Err(_) => probe_pending = false,
+                    }
                 }
             }
         }

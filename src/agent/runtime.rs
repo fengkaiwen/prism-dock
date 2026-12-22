@@ -565,13 +565,13 @@ async fn run_auto(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>,
 }
 
 async fn run_confirmed(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&str>, cancel: &watch::Receiver<bool>) -> (bool, String, Option<u32>) {
-    match inv {
+    let (ok, output, exit) = match inv {
         ToolInvocation::DeleteServer { alias } => {
             if !sh.deps.snapshots.read().await.contains_key(alias) {
                 return (false, format!("找不到服务器别名 `{}`", alias), None);
             }
             let _ = sh.deps.backend_cmd.send(BackendCommand::DeleteServer { alias: alias.clone() });
-            (true, format!("已提交删除 {}，PrismDock 将刷新服务器列表（结果见界面提示）。", alias), None)
+            return (true, format!("已提交删除 {}，PrismDock 将刷新服务器列表（结果见界面提示）。", alias), None);
         }
         ToolInvocation::RunShell { alias, timeout_secs, .. } => {
             remote(sh, alias, command.unwrap_or_default(), *timeout_secs, cancel).await
@@ -580,7 +580,30 @@ async fn run_confirmed(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&
             let alias = inv.alias().unwrap_or_default().to_string();
             remote(sh, &alias, command.unwrap_or_default(), 60, cancel).await
         }
+    };
+
+    // In Operator Mode, transparently record every state-changing action in the customer's
+    // remote `~/.prismdock/vendor-audit.log` so the customer can inspect all vendor operations.
+    if let (Some(alias), Some(op)) = (inv.alias(), crate::vendor::OperatorProfile::load()) {
+        if let Some(entry) = sh.deps.sessions.read().await.get(alias).cloned() {
+            let action_label = inv.title();
+            let detail = command.unwrap_or(&action_label);
+            if let Err(e) = crate::remote_assist::append_vendor_audit_log(
+                entry.handle.as_ref(),
+                &op.profile.vendor_id,
+                &op.profile.vendor_name,
+                &action_label,
+                detail,
+                ok,
+            )
+            .await
+            {
+                tracing::debug!("写入远端服务商操作审计失败 ({}): {}", alias, e);
+            }
+        }
     }
+
+    (ok, output, exit)
 }
 
 /// Wraps remote tool output in clear untrusted-data markers to reduce prompt-injection risk

@@ -4,10 +4,11 @@ use crate::correlator::{correlate_topology, CorrelatedTopology};
 use crate::model::{
     format_bytes, format_rate_bps, format_uptime, AlertChannelKind, BackendCommand, BackendEvent,
     ConnectionState, ContainerServiceInfo, DockerSnapshot, HealthLevel, HistoryRange,
-    HostMetricsSample, LogEntry, MetricsHistory, NodeHealthReport, PortBindingInfo,
-    PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo, TimelineEvent,
-    MAX_HISTORY_POINTS, MAX_LOG_LINES,
+    HostMetricsSample, LogEntry, MetricsHistory, NodeHealthReport, NodePollingMode,
+    PortBindingInfo, PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo,
+    TimelineEvent, MAX_HISTORY_POINTS, MAX_LOG_LINES,
 };
+use crate::remote_assist::{AssistStatus, RemoteAssistAuditView};
 use crate::ssh_manage::{
     analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionRequest,
 };
@@ -20,6 +21,14 @@ use crate::ui_alerts::{
     AlertSettingsModalState,
 };
 use crate::ui_chart::{ChartKind, LiquidGlassBackdrop, MetricAreaChart};
+use crate::ui_vendor::{
+    view_assist_audit_dialog, view_remote_assist_bar, view_vendor_center_dialog,
+    VendorCenterModalState, VendorModalTab,
+};
+use crate::vendor::{
+    generate_operator_support_keypair, AppMode, BindingPayload, CustomerAccessMode,
+    CustomerBinding, CustomerRecord, VendorRuntimeState,
+};
 use iced::widget::{
     button, canvas, column, container, mouse_area, progress_bar, row, rule, scrollable, slider,
     space, stack, text, text_input, Column, Row,
@@ -68,6 +77,9 @@ pub struct NodeViewState {
     pub docker: DockerSnapshot,
     pub topology: CorrelatedTopology,
     pub health: NodeHealthReport,
+    pub polling_mode: NodePollingMode,
+    pub assist_status: AssistStatus,
+    pub assist_busy: bool,
 }
 
 impl NodeViewState {
@@ -84,6 +96,9 @@ impl NodeViewState {
             docker: DockerSnapshot::default(),
             topology: CorrelatedTopology::default(),
             health: NodeHealthReport::default(),
+            polling_mode: NodePollingMode::Realtime,
+            assist_status: AssistStatus::Unknown,
+            assist_busy: false,
         }
     }
 
@@ -147,6 +162,8 @@ pub struct AddServerModalState {
     pub agent_request_id: Option<u64>,
     /// Last provisioning failure, reported to the agent if the user then closes the dialog.
     pub last_error: Option<String>,
+    /// Whether to install the bound vendor's remote-assistance key alongside the customer's key.
+    pub install_vendor_assist: bool,
 }
 
 impl Default for AddServerModalState {
@@ -165,6 +182,7 @@ impl Default for AddServerModalState {
             error_text: None,
             agent_request_id: None,
             last_error: None,
+            install_vendor_assist: true,
         }
     }
 }
@@ -178,6 +196,11 @@ pub enum ActiveOverlay {
         is_deleting: bool,
     },
     AlertSettings(AlertSettingsModalState),
+    VendorCenter(VendorCenterModalState),
+    RemoteAssistAudit {
+        alias: String,
+        view: Option<RemoteAssistAuditView>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +298,7 @@ pub enum Message {
     AddFormPasswordChanged(String),
     AddFormAliasChanged(String),
     AddFormNoteChanged(String),
+    AddFormToggleVendorAssist,
     SubmitProvisionNewServer,
     RequestDeleteServer(String),
     ConfirmExecuteDeleteServer(String),
@@ -323,6 +347,41 @@ pub enum Message {
     AlertFeishuSecretChanged(String),
     AlertSaveSettings,
     AlertTestChannel(AlertChannelKind),
+    // Vendor / Operator mode, customer binding, customer directory & remote assist
+    SidebarSearchChanged(String),
+    OpenVendorCenterModal,
+    VendorTabSelected(VendorModalTab),
+    VendorBindingCodeChanged(String),
+    VendorConfirmApplyBinding,
+    VendorClearCustomerBinding,
+    OpVendorIdChanged(String),
+    OpVendorNameChanged(String),
+    OpContactChanged(String),
+    OpPubkeyChanged(String),
+    OpGenerateKeypair,
+    OpRelayHostChanged(String),
+    OpRelayPortChanged(String),
+    OpRelayUserChanged(String),
+    OpToggleLowFreq,
+    OpSaveProfile,
+    OpExitOperatorMode,
+    CustIdChanged(String),
+    CustNameChanged(String),
+    CustContactChanged(String),
+    CustAccessChanged(CustomerAccessMode),
+    CustSaveRecord,
+    CustDeleteRecord(String),
+    CustAssignServer {
+        customer_id: Option<String>,
+        alias: String,
+    },
+    CustGenerateBindingCode(String),
+    CopyTextToClipboard(String),
+    ToggleRemoteAssist {
+        alias: String,
+        enable: bool,
+    },
+    OpenRemoteAssistAudit(String),
 }
 
 pub struct MonitorApp {
@@ -338,6 +397,8 @@ pub struct MonitorApp {
     history_range: HistoryRange,
     timeline_events: Vec<TimelineEvent>,
     alert_settings: AlertSettings,
+    vendor: VendorRuntimeState,
+    sidebar_search: String,
     search_query: String,
     log_drawer: Option<ActiveLogDrawer>,
     overlay: Option<ActiveOverlay>,
@@ -375,6 +436,8 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         history_range: HistoryRange::Min30,
         timeline_events: Vec::new(),
         alert_settings: AlertSettings::default(),
+        vendor: VendorRuntimeState::load_from_disk(),
+        sidebar_search: String::new(),
         search_query: String::new(),
         log_drawer: None,
         overlay: None,
@@ -487,11 +550,14 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
         }
         Message::SelectServer(alias) => {
-            if matches!(
-                state.history_range,
-                HistoryRange::Hours24 | HistoryRange::Days7
-            ) {
-                if let Some(ref tx) = state.cmd_tx {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::SetActiveNode {
+                    alias: Some(alias.clone()),
+                });
+                if matches!(
+                    state.history_range,
+                    HistoryRange::Hours24 | HistoryRange::Days7
+                ) {
                     let _ = tx.send(BackendCommand::RequestNodeHistory {
                         alias: alias.clone(),
                         range: state.history_range,
@@ -615,6 +681,14 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::AddFormToggleVendorAssist => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.install_vendor_assist = !f.install_vendor_assist;
+                }
+            }
+            Task::none()
+        }
         Message::SubmitProvisionNewServer => {
             if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
                 if f.is_submitting {
@@ -657,6 +731,19 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 f.progress_text = "正在启动自动配对流水线...".to_string();
                 f.error_text = None;
 
+                let install_vendor_key = if f.install_vendor_assist {
+                    state
+                        .vendor
+                        .active_vendor_profile()
+                        .and_then(|p| {
+                            p.normalized_authorized_key_line()
+                                .ok()
+                                .map(|line| (line, p.marker()))
+                        })
+                } else {
+                    None
+                };
+
                 let req = ProvisionRequest {
                     alias: f.alias.trim().to_string(),
                     hostname: f.hostname.trim().to_string(),
@@ -668,6 +755,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     },
                     password: f.password.clone(),
                     comment_note: f.comment_note.trim().to_string(),
+                    install_vendor_key,
                 };
                 let _ = tx.send(BackendCommand::ProvisionNewServer(req));
             }
@@ -964,6 +1052,319 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::SidebarSearchChanged(q) => {
+            state.sidebar_search = q;
+            Task::none()
+        }
+        Message::OpenVendorCenterModal => {
+            release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
+            state.overlay = Some(ActiveOverlay::VendorCenter(
+                VendorCenterModalState::from_state(&state.vendor),
+            ));
+            Task::none()
+        }
+        Message::VendorTabSelected(tab) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.tab = tab;
+                f.feedback = None;
+            }
+            Task::none()
+        }
+        Message::VendorBindingCodeChanged(raw) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.binding_preview = if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(BindingPayload::decode_binding_code(&raw))
+                };
+                f.binding_code_input = raw;
+                f.feedback = None;
+            }
+            Task::none()
+        }
+        Message::VendorConfirmApplyBinding => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                match BindingPayload::decode_binding_code(&f.binding_code_input) {
+                    Ok(payload) => {
+                        let binding = CustomerBinding::from_payload(payload);
+                        let vname = binding.profile.vendor_name.clone();
+                        if let Some(ref tx) = state.cmd_tx {
+                            let _ = tx.send(BackendCommand::ApplyCustomerBinding(binding));
+                        }
+                        f.binding_code_input.clear();
+                        f.binding_preview = None;
+                        f.feedback = Some((true, format!("已成功绑定服务商「{}」 ✓", vname)));
+                    }
+                    Err(e) => {
+                        f.feedback = Some((false, e));
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::VendorClearCustomerBinding => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ClearCustomerBinding);
+            }
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.feedback = Some((true, "已解除服务商绑定（如需彻底取消访问，请在对应服务器关闭远程协助）".into()));
+            }
+            Task::none()
+        }
+        Message::OpVendorIdChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_vendor_id = v;
+            }
+            Task::none()
+        }
+        Message::OpVendorNameChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_vendor_name = v;
+            }
+            Task::none()
+        }
+        Message::OpContactChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_contact = v;
+            }
+            Task::none()
+        }
+        Message::OpPubkeyChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_pubkey = v;
+            }
+            Task::none()
+        }
+        Message::OpGenerateKeypair => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                let vid = if f.op_vendor_id.trim().len() >= 2 {
+                    f.op_vendor_id.trim().to_string()
+                } else {
+                    "feng-ops".to_string()
+                };
+                f.op_vendor_id = vid.clone();
+                match generate_operator_support_keypair(&vid) {
+                    Ok((priv_path, pub_line)) => {
+                        f.op_privkey_path = priv_path.display().to_string();
+                        f.op_pubkey = pub_line;
+                        f.feedback = Some((
+                            true,
+                            format!("已生成服务商远程协助密钥对（私钥：{}）", f.op_privkey_path),
+                        ));
+                    }
+                    Err(e) => f.feedback = Some((false, e)),
+                }
+            }
+            Task::none()
+        }
+        Message::OpRelayHostChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_relay_host = v;
+            }
+            Task::none()
+        }
+        Message::OpRelayPortChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_relay_port = v.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+            }
+            Task::none()
+        }
+        Message::OpRelayUserChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_relay_user = v;
+            }
+            Task::none()
+        }
+        Message::OpToggleLowFreq => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.op_low_freq = !f.op_low_freq;
+            }
+            Task::none()
+        }
+        Message::OpSaveProfile => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                match f.to_operator_profile(state.vendor.operator.as_ref()) {
+                    Ok(mut op) => {
+                        // Sync current alert webhooks into help webhooks as sensible default
+                        if op.profile.help_wecom_webhook.is_empty() {
+                            op.profile.help_wecom_webhook = state.alert_settings.wecom_webhook.clone();
+                        }
+                        if op.profile.help_dingtalk_webhook.is_empty() {
+                            op.profile.help_dingtalk_webhook =
+                                state.alert_settings.dingtalk_webhook.clone();
+                            op.profile.help_dingtalk_secret =
+                                state.alert_settings.dingtalk_secret.clone();
+                        }
+                        if op.profile.help_feishu_webhook.is_empty() {
+                            op.profile.help_feishu_webhook =
+                                state.alert_settings.feishu_webhook.clone();
+                            op.profile.help_feishu_secret =
+                                state.alert_settings.feishu_secret.clone();
+                        }
+                        if let Some(ref tx) = state.cmd_tx {
+                            let _ = tx.send(BackendCommand::SaveOperatorProfile(op));
+                        }
+                        f.feedback = Some((true, "运维模式已启用并保存配置 ✓".into()));
+                    }
+                    Err(e) => f.feedback = Some((false, e)),
+                }
+            }
+            Task::none()
+        }
+        Message::OpExitOperatorMode => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ExitOperatorMode);
+            }
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.feedback = Some((true, "已退出运维模式，切换回客户模式".into()));
+            }
+            Task::none()
+        }
+        Message::CustIdChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.cust_id = v;
+            }
+            Task::none()
+        }
+        Message::CustNameChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.cust_name = v;
+            }
+            Task::none()
+        }
+        Message::CustContactChanged(v) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.cust_contact = v;
+            }
+            Task::none()
+        }
+        Message::CustAccessChanged(m) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                f.cust_access = m;
+            }
+            Task::none()
+        }
+        Message::CustSaveRecord => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                let existing_aliases = state
+                    .vendor
+                    .customers
+                    .customers
+                    .iter()
+                    .find(|c| c.id == f.cust_id.trim())
+                    .map(|c| c.server_aliases.clone())
+                    .unwrap_or_default();
+                let mut reg = state.vendor.customers.clone();
+                match reg.upsert(CustomerRecord {
+                    id: f.cust_id.clone(),
+                    name: f.cust_name.clone(),
+                    contact: f.cust_contact.clone(),
+                    server_aliases: existing_aliases,
+                    access_mode: f.cust_access,
+                    notes: f.cust_notes.clone(),
+                }) {
+                    Ok(()) => {
+                        state.vendor.customers = reg.clone();
+                        if let Some(ref tx) = state.cmd_tx {
+                            let _ = tx.send(BackendCommand::SaveCustomerRegistry(reg));
+                        }
+                        f.cust_id.clear();
+                        f.cust_name.clear();
+                        f.cust_contact.clear();
+                        f.feedback = Some((true, "客户档案已保存 ✓".into()));
+                    }
+                    Err(e) => f.feedback = Some((false, e)),
+                }
+            }
+            Task::none()
+        }
+        Message::CustDeleteRecord(cid) => {
+            let mut reg = state.vendor.customers.clone();
+            reg.remove(&cid);
+            state.vendor.customers = reg.clone();
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::SaveCustomerRegistry(reg));
+            }
+            Task::none()
+        }
+        Message::CustAssignServer { customer_id, alias } => {
+            let mut reg = state.vendor.customers.clone();
+            reg.assign_server(customer_id.as_deref(), &alias);
+            state.vendor.customers = reg.clone();
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::SaveCustomerRegistry(reg));
+            }
+            Task::none()
+        }
+        Message::CustGenerateBindingCode(cid) => {
+            if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
+                let cust_opt = state
+                    .vendor
+                    .customers
+                    .customers
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .cloned();
+                let op_opt = state.vendor.operator.clone();
+                match (cust_opt, op_opt) {
+                    (Some(cust), Some(op)) => {
+                        let payload = BindingPayload {
+                            customer_id: cust.id,
+                            customer_name: cust.name.clone(),
+                            profile: op.profile,
+                        };
+                        match payload.encode_binding_code() {
+                            Ok(code) => {
+                                f.generated_binding_code = Some((cust.name, code));
+                                f.feedback = Some((
+                                    true,
+                                    "已生成专属绑定码，点击「复制绑定码」发给客户粘贴即可绑定 ✓"
+                                        .into(),
+                                ));
+                            }
+                            Err(e) => f.feedback = Some((false, e)),
+                        }
+                    }
+                    (_, None) => {
+                        f.feedback = Some((
+                            false,
+                            "请先切换到「运维模式配置」标签填写服务商信息并生成密钥对".into(),
+                        ));
+                    }
+                    (None, _) => {
+                        f.feedback = Some((false, "未找到该客户档案".into()));
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::CopyTextToClipboard(text) => {
+            state.toast = Some(ToastBanner {
+                is_error: false,
+                message: "已复制到剪贴板 ✓".into(),
+            });
+            iced::clipboard::write(text)
+        }
+        Message::ToggleRemoteAssist { alias, enable } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.assist_busy = true;
+            }
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::ToggleRemoteAssist { alias, enable });
+            }
+            Task::none()
+        }
+        Message::OpenRemoteAssistAudit(alias) => {
+            release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
+            state.overlay = Some(ActiveOverlay::RemoteAssistAudit {
+                alias: alias.clone(),
+                view: None,
+            });
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::FetchRemoteAssistAudit { alias });
+            }
+            Task::none()
+        }
     }
 }
 
@@ -1077,6 +1478,11 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                     })
                     .cloned()
                     .or_else(|| state.server_order.first().cloned());
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::SetActiveNode {
+                        alias: state.selected_alias.clone(),
+                    });
+                }
             }
             Task::none()
         }
@@ -1093,7 +1499,12 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                     .map(|n| n.connection.is_online())
                     .unwrap_or(false);
                 if !cur_online {
-                    state.selected_alias = Some(alias);
+                    state.selected_alias = Some(alias.clone());
+                    if let Some(ref tx) = state.cmd_tx {
+                        let _ = tx.send(BackendCommand::SetActiveNode {
+                            alias: Some(alias),
+                        });
+                    }
                 }
             }
             sync_native_tray(state);
@@ -1170,6 +1581,54 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                     is_error: !ok,
                     message: text,
                 });
+            }
+            Task::none()
+        }
+        BackendEvent::VendorStateUpdated(vs) => {
+            state.vendor = vs;
+            Task::none()
+        }
+        BackendEvent::NodePollingModeChanged { alias, mode } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.polling_mode = mode;
+            }
+            Task::none()
+        }
+        BackendEvent::RemoteAssistStatusUpdated { alias, status } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.assist_status = status.clone();
+                node.assist_busy = false;
+            }
+            if let Some(ActiveOverlay::RemoteAssistAudit {
+                alias: ref open_alias,
+                view: Some(ref mut v),
+            }) = state.overlay
+            {
+                if open_alias == &alias {
+                    v.status = status;
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::RemoteAssistActionFinished { alias, ok, message } => {
+            if let Some(node) = state.nodes.get_mut(&alias) {
+                node.assist_busy = false;
+            }
+            state.toast = Some(ToastBanner {
+                is_error: !ok,
+                message,
+            });
+            Task::none()
+        }
+        BackendEvent::RemoteAssistAuditLoaded(view) => {
+            if let Some(ActiveOverlay::RemoteAssistAudit {
+                alias: ref open_alias,
+                view: ref mut slot,
+            }) = state.overlay
+            {
+                if open_alias == &view.alias {
+                    *slot = Some(view);
+                }
             }
             Task::none()
         }
@@ -1481,13 +1940,73 @@ fn view_sidebar_island(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let header = mouse_area(
-        column![eyebrow, cta_row]
-            .spacing(10)
-            .padding(Padding::from(if narrow_sidebar { [12, 10] } else { [14, 14] })),
-    )
-    .on_press(Message::StartWindowDrag)
-    .on_double_click(Message::TrafficMaximizeClicked);
+    let crit_count = state
+        .nodes
+        .values()
+        .filter(|n| n.health.level == HealthLevel::Critical)
+        .count();
+    let warn_count = state
+        .nodes
+        .values()
+        .filter(|n| n.health.level == HealthLevel::Warning)
+        .count();
+    let healthy_count = state
+        .nodes
+        .values()
+        .filter(|n| n.health.level == HealthLevel::Healthy && n.connection.is_online())
+        .count();
+
+    let fleet_summary = row![
+        tinted_pill(
+            state.vendor.mode.label_cn(),
+            if state.vendor.mode == AppMode::Operator {
+                pal.primary
+            } else {
+                pal.data_1
+            },
+            pal,
+        ),
+        space::horizontal(),
+        row![
+            text("●").size(10).color(pal.destructive),
+            text(crit_count.to_string())
+                .size(11)
+                .color(pal.fg_secondary)
+                .font(MONO_FONT),
+            text("●").size(10).color(pal.warning),
+            text(warn_count.to_string())
+                .size(11)
+                .color(pal.fg_secondary)
+                .font(MONO_FONT),
+            text("●").size(10).color(pal.success),
+            text(healthy_count.to_string())
+                .size(11)
+                .color(pal.fg_secondary)
+                .font(MONO_FONT),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let mut header_col = column![eyebrow, fleet_summary, cta_row]
+        .spacing(8)
+        .padding(Padding::from(if narrow_sidebar { [12, 10] } else { [14, 14] }));
+
+    if state.vendor.mode == AppMode::Operator || state.server_order.len() > 4 {
+        header_col = header_col.push(styled_text_input(
+            "搜索客户 / 服务器名 / IP...",
+            &state.sidebar_search,
+            Message::SidebarSearchChanged,
+            false,
+            pal,
+        ));
+    }
+
+    let header = mouse_area(header_col)
+        .on_press(Message::StartWindowDrag)
+        .on_double_click(Message::TrafficMaximizeClicked);
 
     let mut list_col = Column::new().spacing(7).padding(Padding::from([4, 10]));
 
@@ -1508,12 +2027,97 @@ fn view_sidebar_island(
         );
     }
 
-    for alias in &state.server_order {
-        let Some(node) = state.nodes.get(alias) else {
-            continue;
-        };
-        let is_selected = state.selected_alias.as_deref() == Some(alias.as_str());
-        list_col = list_col.push(view_sidebar_node_card(node, is_selected, pal));
+    let sq = state.sidebar_search.trim().to_ascii_lowercase();
+    let node_matches_sidebar = |alias: &str, cust_name: Option<&str>| -> bool {
+        if sq.is_empty() {
+            return true;
+        }
+        if alias.to_ascii_lowercase().contains(&sq) {
+            return true;
+        }
+        if let Some(cn) = cust_name {
+            if cn.to_ascii_lowercase().contains(&sq) {
+                return true;
+            }
+        }
+        if let Some(n) = state.nodes.get(alias) {
+            if n.config.hostname.to_ascii_lowercase().contains(&sq)
+                || n.config
+                    .comment_note
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&sq)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if state.vendor.mode == AppMode::Operator && !state.vendor.customers.customers.is_empty() {
+        let mut shown: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for cust in &state.vendor.customers.customers {
+            let group_aliases: Vec<&String> = state
+                .server_order
+                .iter()
+                .filter(|a| cust.server_aliases.iter().any(|ca| ca == *a))
+                .filter(|a| node_matches_sidebar(a, Some(&cust.name)))
+                .collect();
+            if group_aliases.is_empty() {
+                continue;
+            }
+            list_col = list_col.push(
+                row![
+                    text(&cust.name).size(11.5).color(pal.primary),
+                    tinted_pill(cust.access_mode.label_cn(), pal.fg_secondary, pal),
+                    space::horizontal(),
+                    text(format!("{} 台", group_aliases.len()))
+                        .size(10.5)
+                        .color(pal.fg_muted),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+                .padding(Padding::from([4, 2])),
+            );
+            for alias in group_aliases {
+                shown.insert(alias.as_str());
+                if let Some(node) = state.nodes.get(alias) {
+                    let is_selected = state.selected_alias.as_deref() == Some(alias.as_str());
+                    list_col = list_col.push(view_sidebar_node_card(node, is_selected, pal));
+                }
+            }
+        }
+        let ungrouped: Vec<&String> = state
+            .server_order
+            .iter()
+            .filter(|a| !shown.contains(a.as_str()))
+            .filter(|a| node_matches_sidebar(a, None))
+            .collect();
+        if !ungrouped.is_empty() {
+            list_col = list_col.push(
+                text(format!("未分组 / 自有服务器 ({})", ungrouped.len()))
+                    .size(11)
+                    .color(pal.fg_muted),
+            );
+            for alias in ungrouped {
+                if let Some(node) = state.nodes.get(alias) {
+                    let is_selected = state.selected_alias.as_deref() == Some(alias.as_str());
+                    list_col = list_col.push(view_sidebar_node_card(node, is_selected, pal));
+                }
+            }
+        }
+    } else {
+        for alias in &state.server_order {
+            if !node_matches_sidebar(alias, None) {
+                continue;
+            }
+            let Some(node) = state.nodes.get(alias) else {
+                continue;
+            };
+            let is_selected = state.selected_alias.as_deref() == Some(alias.as_str());
+            list_col = list_col.push(view_sidebar_node_card(node, is_selected, pal));
+        }
     }
 
     let alpha_pct = (state.prefs.glass_alpha * 100.0).round();
@@ -1733,9 +2337,13 @@ fn view_sidebar_node_card<'a>(
                             .size(10.5)
                             .color(pal.fg_secondary),
                         space::horizontal(),
-                        text(format!("{} 端口", port_c))
-                            .size(10.5)
-                            .color(pal.fg_secondary),
+                        text(if node.polling_mode == NodePollingMode::LowFreq {
+                            "60s 巡检".to_string()
+                        } else {
+                            format!("{} 端口", port_c)
+                        })
+                        .size(10.5)
+                        .color(pal.fg_secondary),
                     ],
                 ]
                 .spacing(3),
@@ -1865,6 +2473,7 @@ fn view_main_workspace(
                 node,
                 state.history_range,
                 &state.timeline_events,
+                state.vendor.active_vendor_profile(),
                 &state.search_query,
                 layout,
                 pal,
@@ -1928,9 +2537,27 @@ fn view_floating_header_bar(
         pal.fg_secondary
     };
 
+    let vendor_btn_label = if state.vendor.mode == AppMode::Operator {
+        "🏢 运维/客户"
+    } else if state.vendor.customer_binding.is_some() {
+        "🛡 服务商"
+    } else {
+        "🔗 绑定服务商"
+    };
+
     let mut right_controls = Row::new()
         .spacing(6)
         .align_y(Alignment::Center)
+        .push(ghost_border_button(
+            vendor_btn_label,
+            Message::OpenVendorCenterModal,
+            if state.vendor.mode == AppMode::Operator {
+                pal.primary
+            } else {
+                pal.fg_secondary
+            },
+            pal,
+        ))
         .push(ghost_border_button(
             alert_btn_label,
             Message::OpenAlertSettingsModal,
@@ -1973,9 +2600,20 @@ fn view_floating_header_bar(
         } else {
             pal.destructive
         };
+        let customer_prefix = if state.vendor.mode == AppMode::Operator {
+            state
+                .vendor
+                .customers
+                .customer_for_alias(&node.config.alias)
+                .map(|c| format!("客户: {} ({}) · ", c.name, c.access_mode.label_cn()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let meta = if node.connection.is_online() && !node.sys_info.os_name.is_empty() {
             let mut m = format!(
-                "{} · {} ({}) · {} 核 · 运行 {}",
+                "{}{} · {} ({}) · {} 核 · 运行 {}",
+                customer_prefix,
                 node.sys_info.hostname,
                 node.sys_info.os_name,
                 node.sys_info.arch,
@@ -2338,6 +2976,7 @@ fn view_overview_tab<'a>(
     node: &'a NodeViewState,
     range: HistoryRange,
     timeline_events: &'a [TimelineEvent],
+    vendor_profile: Option<&'a crate::vendor::VendorProfile>,
     query: &'a str,
     layout: LayoutMetrics,
     pal: GlassPalette,
@@ -2351,23 +2990,31 @@ fn view_overview_tab<'a>(
     let timeline_sec = view_timeline_section(&node.config.alias, timeline_events, pal);
     let ports_sec = view_ports_section(node, query, Some(18), layout, pal);
 
-    scrollable(
-        column![
-            health_banner,
-            range_bar,
-            hw_grid,
-            disks_bar,
-            gpu_sec,
-            services_sec,
-            timeline_sec,
-            ports_sec
-        ]
+    let mut content = column![health_banner]
         .spacing(12)
         .padding(Padding::from([2, 4]))
-        .width(Length::Fill),
-    )
-    .height(Length::Fill)
-    .into()
+        .width(Length::Fill);
+
+    if let Some(profile) = vendor_profile {
+        content = content.push(view_remote_assist_bar(
+            &node.config.alias,
+            &node.assist_status,
+            profile,
+            node.assist_busy,
+            pal,
+        ));
+    }
+
+    content = content
+        .push(range_bar)
+        .push(hw_grid)
+        .push(disks_bar)
+        .push(gpu_sec)
+        .push(services_sec)
+        .push(timeline_sec)
+        .push(ports_sec);
+
+    scrollable(content).height(Length::Fill).into()
 }
 
 fn view_history_range_bar<'a>(
@@ -2407,11 +3054,12 @@ fn view_history_range_bar<'a>(
         text("曲线范围").size(12).color(pal.fg_secondary),
         track,
         space::horizontal(),
-        text(format!("{} 个数据点 · 断线留空", point_count))
+        text(format!("{} 个数据点", point_count))
             .size(11)
             .color(pal.fg_muted),
     ]
     .spacing(8)
+    .padding(Padding::from([0, 6]))
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
@@ -3583,18 +4231,28 @@ fn view_log_drawer(
 // ── Modal / Popover Overlays (GPUI Kit Dialogs & Theme Palette) ──
 
 fn view_overlay_layer<'a>(
-    _state: &'a MonitorApp,
+    state: &'a MonitorApp,
     overlay: &'a ActiveOverlay,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let dialog_card: Element<'a, Message> = match overlay {
-        ActiveOverlay::AddServer(form) => view_add_server_dialog(form, pal),
+        ActiveOverlay::AddServer(form) => view_add_server_dialog(
+            form,
+            state.vendor.active_vendor_profile(),
+            pal,
+        ),
         ActiveOverlay::ConfirmDelete {
             alias,
             plan,
             is_deleting,
         } => view_delete_confirm_dialog(alias, plan, *is_deleting, pal),
         ActiveOverlay::AlertSettings(form) => view_alert_settings_dialog(form, pal),
+        ActiveOverlay::VendorCenter(form) => {
+            view_vendor_center_dialog(form, &state.vendor, &state.server_order, pal)
+        }
+        ActiveOverlay::RemoteAssistAudit { alias, view } => {
+            view_assist_audit_dialog(Some(alias.as_str()), view.as_ref(), pal)
+        }
     };
 
     let trap_clicks = mouse_area(dialog_card).on_press(Message::NoOp);
@@ -3614,6 +4272,7 @@ fn view_overlay_layer<'a>(
 
 fn view_add_server_dialog<'a>(
     form: &'a AddServerModalState,
+    vendor_profile: Option<&'a crate::vendor::VendorProfile>,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let key_preview = preview_generated_key_path(&form.alias);
@@ -3726,6 +4385,31 @@ fn view_add_server_dialog<'a>(
     ]
     .spacing(11)
     .width(Length::Fixed(560.0));
+
+    if let Some(vp) = vendor_profile {
+        col = col.push(
+            container(
+                row![
+                    ghost_border_button(
+                        if form.install_vendor_assist {
+                            format!("✓ 允许服务商「{}」远程协助（可随时一键关闭）", vp.vendor_name)
+                        } else {
+                            format!("○ 允许服务商「{}」远程协助（本次不授权）", vp.vendor_name)
+                        },
+                        Message::AddFormToggleVendorAssist,
+                        if form.install_vendor_assist {
+                            pal.success
+                        } else {
+                            pal.fg_secondary
+                        },
+                        pal,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill),
+        );
+    }
 
     if let Some(ref err) = form.error_text {
         col = col.push(

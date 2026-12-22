@@ -113,6 +113,53 @@ while :; do
 done
 "#;
 
+/// Lightweight 60-second patrol script for unselected servers in Operator Mode (100-200 servers).
+/// Skips `ss -tulnp`, cgroup PID walks, and GPU process lookups while keeping full health signals.
+pub const REMOTE_LOWFREQ_SCRIPT: &str = r#"export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+host_name=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown)
+os_pretty=$( (. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME") || uname -sr 2>/dev/null || echo Linux )
+kern=$(uname -r 2>/dev/null || echo unknown)
+arch=$(uname -m 2>/dev/null || echo unknown)
+cpu_mod=$(grep -m1 -E 'model name|Model|Hardware' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//')
+cores=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+to=
+command -v timeout >/dev/null 2>&1 && to="timeout 3"
+
+while :; do
+  printf '===META===\nhostname=%s\nos=%s\nkernel=%s\narch=%s\ncpu_model=%s\ncores=%s\n' "$host_name" "$os_pretty" "$kern" "$arch" "$cpu_mod" "$cores"
+  printf '===UPTIME===\n'
+  cat /proc/uptime 2>/dev/null
+  printf '===LOAD===\n'
+  cat /proc/loadavg 2>/dev/null
+  printf '===CPU===\n'
+  grep '^cpu ' /proc/stat 2>/dev/null
+  printf '===MEM===\n'
+  cat /proc/meminfo 2>/dev/null
+  printf '===NET===\n'
+  cat /proc/net/dev 2>/dev/null
+  printf '===DISKIO===\n'
+  cat /proc/diskstats 2>/dev/null
+  printf '===OOM===\n'
+  grep -m1 '^oom_kill ' /proc/vmstat 2>/dev/null
+  printf '===DF===\n'
+  $to df -PT -B1 -x nfs -x nfs4 -x cifs 2>/dev/null || $to df -PT -B1 2>/dev/null
+  printf '===DFI===\n'
+  $to df -Pi -x tmpfs -x devtmpfs -x overlay -x squashfs -x nfs -x nfs4 -x cifs 2>/dev/null
+  printf '===REBOOT===\n'
+  [ -f /var/run/reboot-required ] && echo 1 || echo 0
+  printf '===FAILED_UNITS===\n'
+  if command -v systemctl >/dev/null 2>&1; then
+    $to systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | head -n 10
+  fi
+  printf '===SSH_FAIL===\n'
+  if command -v journalctl >/dev/null 2>&1; then
+    $to journalctl -u ssh -u sshd --since "10 minutes ago" --no-pager -q 2>/dev/null | grep -cE 'Failed password|Invalid user|authentication failure' || true
+  fi
+  printf '<<<RSMON_FRAME_END>>>\n'
+  sleep 60 || exit 0
+done
+"#;
+
 #[derive(Debug, Clone, Default)]
 struct CpuTimes {
     idle_all: u64,

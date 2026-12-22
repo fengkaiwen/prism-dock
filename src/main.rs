@@ -7,6 +7,7 @@ mod collector_host;
 mod correlator;
 mod health;
 mod model;
+mod remote_assist;
 mod ssh_config;
 mod ssh_host_key;
 mod ssh_manage;
@@ -18,6 +19,8 @@ mod ui;
 mod ui_agent;
 mod ui_alerts;
 mod ui_chart;
+mod ui_vendor;
+mod vendor;
 
 use crate::correlator::correlate_topology;
 use crate::model::{

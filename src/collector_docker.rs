@@ -65,6 +65,23 @@ pub async fn poll_docker_snapshot(
     docker: &Docker,
     state: &mut DockerCollectorState,
 ) -> (DockerSnapshot, HashMap<String, HashSet<u32>>) {
+    poll_docker_snapshot_inner(docker, state, false).await
+}
+
+/// Lightweight patrol poll for unselected servers in Operator Mode: lists containers and lazily
+/// inspects stopped/unhealthy ones, skipping per-container `stats` and `top` calls.
+pub async fn poll_docker_lowfreq(
+    docker: &Docker,
+    state: &mut DockerCollectorState,
+) -> (DockerSnapshot, HashMap<String, HashSet<u32>>) {
+    poll_docker_snapshot_inner(docker, state, true).await
+}
+
+async fn poll_docker_snapshot_inner(
+    docker: &Docker,
+    state: &mut DockerCollectorState,
+    lightweight: bool,
+) -> (DockerSnapshot, HashMap<String, HashSet<u32>>) {
     if state.docker_version.is_none() {
         if let Ok(ver) = docker.version().await {
             state.docker_version = ver.version;
@@ -136,6 +153,9 @@ pub async fn poll_docker_snapshot(
                 .ok()
                 .and_then(|r| r.ok());
                 return (id, ins, None, None);
+            }
+            if lightweight {
+                return (id, None, None, None);
             }
             let inspect_fut =
                 tokio::time::timeout(std::time::Duration::from_secs(4), docker.inspect_container(&id, None));

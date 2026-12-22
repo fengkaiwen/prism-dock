@@ -37,6 +37,9 @@ pub struct ProvisionRequest {
     pub user: String,
     pub password: String,
     pub comment_note: String,
+    /// Optional `(normalized_openssh_key_line, marker)` for vendor remote assistance installed
+    /// alongside the customer's own key during pairing.
+    pub install_vendor_key: Option<(String, String)>,
 }
 
 impl fmt::Debug for ProvisionRequest {
@@ -417,6 +420,7 @@ where
         &req.user,
         &req.password,
         &pub_openssh_line,
+        req.install_vendor_key.as_ref(),
     )
     .await;
 
@@ -499,6 +503,7 @@ async fn deploy_pubkey_with_password(
     user: &str,
     password: &str,
     pub_openssh_line: &str,
+    vendor_key: Option<&(String, String)>,
 ) -> Result<(), String> {
     let mut ssh_cfg = russh::client::Config::default();
     ssh_cfg.inactivity_timeout = Some(Duration::from_secs(15));
@@ -534,9 +539,17 @@ async fn deploy_pubkey_with_password(
 
     // Safe single-quote escaping for POSIX sh
     let escaped_pub = pub_openssh_line.replace('\'', "'\"'\"'");
+    let vendor_step = match vendor_key {
+        Some((vk_line, marker)) => format!(
+            " && ({})",
+            crate::remote_assist::build_enable_assist_cmd(vk_line, marker)
+        ),
+        None => String::new(),
+    };
     let install_cmd = format!(
-        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{pub}' ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' '{pub}' >> ~/.ssh/authorized_keys) && echo RSMON_PUBKEY_OK",
-        pub = escaped_pub
+        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{pub}' ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' '{pub}' >> ~/.ssh/authorized_keys){vendor_step} && echo RSMON_PUBKEY_OK",
+        pub = escaped_pub,
+        vendor_step = vendor_step
     );
 
     let channel = session
@@ -958,6 +971,7 @@ Host default-key-srv
             user: "root".into(),
             password: "SuperSecretPassword!".into(),
             comment_note: String::new(),
+            install_vendor_key: None,
         };
         let dbg = format!("{:?}", req);
         assert!(!dbg.contains("SuperSecretPassword!"));
