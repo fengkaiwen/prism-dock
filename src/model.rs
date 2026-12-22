@@ -1,4 +1,4 @@
-use crate::ssh_manage::ProvisionRequest;
+use crate::ssh_manage::{DeletionOutcome, ProvisionRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -622,6 +622,10 @@ pub enum BackendCommand {
     ProvisionNewServer(ProvisionRequest),
     DeleteServer {
         alias: String,
+        remove_remote_key: bool,
+    },
+    UndoDeleteServer {
+        trash_dir: PathBuf,
     },
     UpdateAlertSettings(crate::alerts::AlertSettings),
     TestAlertChannel {
@@ -734,6 +738,9 @@ pub enum BackendEvent {
     },
     ServerDeleted {
         alias: String,
+        result: Result<DeletionOutcome, String>,
+    },
+    ServerRestored {
         result: Result<String, String>,
     },
     TrayShowWindow,

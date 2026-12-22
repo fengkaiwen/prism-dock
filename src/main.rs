@@ -7,6 +7,7 @@ mod collector_host;
 mod correlator;
 mod health;
 mod model;
+mod onboarding;
 mod quick_fix;
 mod relay;
 mod remote_assist;

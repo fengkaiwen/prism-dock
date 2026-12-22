@@ -1,13 +1,18 @@
+use crate::agent::exec::run_remote;
+use crate::agent::runtime::SshHandle;
 use crate::ssh_config::user_home_dir;
 use crate::ssh_host_key::{
     prefer_known_host_key_algorithms, remove_known_hosts_entries, SshClientHandler,
 };
 use chrono::Local;
+use russh::client::{AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     key::PrivateKeyWithHashAlg,
     load_secret_key,
     ssh_key::{Algorithm, LineEnding, PrivateKey},
 };
+use russh::MethodKind;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -15,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
 /// Overwrite sensitive UTF-8 string bytes with zeroes before freeing.
 fn scrub_string(s: &mut String) {
@@ -30,35 +36,74 @@ fn scrub_string(s: &mut String) {
 }
 
 #[derive(Clone)]
+pub enum ProvisionAuth {
+    /// One-time password (supports both `password` and `keyboard-interactive` SSH auth).
+    Password(String),
+    /// Existing `.pem` / OpenSSH private key file path + optional passphrase.
+    PrivateKeyFile { path: String, passphrase: String },
+}
+
+impl ProvisionAuth {
+    fn scrub(&mut self) {
+        match self {
+            ProvisionAuth::Password(p) => scrub_string(p),
+            ProvisionAuth::PrivateKeyFile { passphrase, .. } => scrub_string(passphrase),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct ProvisionRequest {
     pub alias: String,
     pub hostname: String,
     pub port: u16,
     pub user: String,
-    pub password: String,
+    pub auth: ProvisionAuth,
     pub comment_note: String,
     /// Optional `(normalized_openssh_key_line, marker)` for vendor remote assistance installed
     /// alongside the customer's own key during pairing.
     pub install_vendor_key: Option<(String, String)>,
+    /// When true ("一键重新配对"), replaces an existing `Host <alias>` block only after new key verifies.
+    pub replace_existing: bool,
 }
 
 impl fmt::Debug for ProvisionRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let auth_desc = match &self.auth {
+            ProvisionAuth::Password(_) => "Password([REDACTED])".to_string(),
+            ProvisionAuth::PrivateKeyFile { path, .. } => {
+                format!("PrivateKeyFile({:?}, passphrase=[REDACTED])", path)
+            }
+        };
         f.debug_struct("ProvisionRequest")
             .field("alias", &self.alias)
             .field("hostname", &self.hostname)
             .field("port", &self.port)
             .field("user", &self.user)
-            .field("password", &"[REDACTED]")
+            .field("auth", &auth_desc)
             .field("comment_note", &self.comment_note)
+            .field("replace_existing", &self.replace_existing)
             .finish()
     }
 }
 
 impl Drop for ProvisionRequest {
     fn drop(&mut self) {
-        scrub_string(&mut self.password);
+        self.auth.scrub();
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletionOutcome {
+    pub message: String,
+    pub trash_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TrashManifest {
+    alias: String,
+    removed_block_text: String,
+    moved_keys: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,8 +296,13 @@ pub fn analyze_server_deletion_in_str(
     })
 }
 
-/// Safely delete a server from `~/.ssh/config`, clean `known_hosts`, and move exclusive keys into `~/.ssh/.rs-monitor-trash/`.
-pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
+/// Safely delete a server from `~/.ssh/config`, clean `known_hosts`, optionally remove PrismDock's
+/// exclusive public key from remote `~/.ssh/authorized_keys`, and move local exclusive keys into
+/// `~/.ssh/.rs-monitor-trash/<ts>_<alias>/` with a manifest enabling one-click Undo.
+pub async fn execute_server_deletion(
+    alias: &str,
+    remote_cleanup_session: Option<&SshHandle>,
+) -> Result<DeletionOutcome, String> {
     let home = user_home_dir();
     let ssh_dir = home.join(".ssh");
     let config_path = ssh_dir.join("config");
@@ -260,6 +310,27 @@ pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
     let content = fs::read_to_string(&config_path)
         .map_err(|e| format!("读取 ~/.ssh/config 失败: {}", e))?;
     let plan = analyze_server_deletion_in_str(&content, alias, &home)?;
+
+    // Optional remote authorized_keys cleanup (ONLY for exclusive keys owned by this node)
+    let mut remote_removed_note = String::new();
+    if let Some(handle) = remote_cleanup_session {
+        let mut removed_cnt = 0usize;
+        for kf in &plan.exclusive_keys_to_remove {
+            if kf.to_string_lossy().ends_with(".pub") {
+                if let Ok(pub_line) = fs::read_to_string(kf) {
+                    let trimmed = pub_line.trim();
+                    if !trimmed.is_empty() && !trimmed.contains('\n') {
+                        if remove_remote_authorized_key_line(handle, trimmed).await.is_ok() {
+                            removed_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if removed_cnt > 0 {
+            remote_removed_note = format!("，已同步从远端撤销 {} 把专属公钥", removed_cnt);
+        }
+    }
 
     // 1. Create timestamped trash backup folder (`0700`)
     let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -278,13 +349,14 @@ pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
         let _ = fs::copy(&known_hosts_path, trash_dir.join("known_hosts.bak"));
     }
 
-    // 2. Remove Host block from ~/.ssh/config and write atomically with `0600`
-    let updated_config = remove_host_block_from_config(&content, alias);
+    // Extract the exact removed block so Undo can re-insert surgically without overwriting later edits.
+    let (updated_config, removed_block_text) =
+        extract_and_remove_host_block(&content, alias);
     write_file_mode_600(&config_path, &updated_config)
         .map_err(|e| format!("更新 ~/.ssh/config 失败: {}", e))?;
 
     // 3. Unload from ssh-agent and move exclusive private/public keys into trash_dir
-    let mut moved_count = 0usize;
+    let mut moved_keys: Vec<(String, String)> = Vec::new();
     for key_file in &plan.exclusive_keys_to_remove {
         if !key_file.to_string_lossy().ends_with(".pub") {
             let _ = silent_cmd("ssh-add")
@@ -294,16 +366,25 @@ pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
                 .await;
         }
         if key_file.exists() {
-            if let Some(fname) = key_file.file_name() {
+            if let Some(fname) = key_file.file_name().and_then(|n| n.to_str()) {
                 let dst = trash_dir.join(fname);
                 if fs::rename(key_file, &dst).is_err() {
                     if fs::copy(key_file, &dst).is_ok() {
                         let _ = fs::remove_file(key_file);
                     }
                 }
-                moved_count += 1;
+                moved_keys.push((key_file.display().to_string(), fname.to_string()));
             }
         }
+    }
+
+    let manifest = TrashManifest {
+        alias: alias.to_string(),
+        removed_block_text,
+        moved_keys: moved_keys.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+        let _ = write_file_mode_600(&trash_dir.join("manifest.json"), &json);
     }
 
     // 4. Clean known_hosts entry for the exact `(host, port)` / `HostKeyAlias` only if no other Host shares it
@@ -320,13 +401,98 @@ pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
         let _ = remove_known_hosts_entries(kh_host, kh_port, &known_hosts_path).await;
     }
 
-    Ok(format!(
-        "已移除节点 `{}`（清理密钥文件 {} 个，备份位于 ~/.ssh/.rs-monitor-trash/{}_{}）",
-        alias, moved_count, ts, safe_alias
-    ))
+    let message = format!(
+        "已移除服务器 `{}`（暂存回收站，密钥 {} 个{}）",
+        alias,
+        moved_keys.len(),
+        remote_removed_note
+    );
+    Ok(DeletionOutcome {
+        message,
+        trash_dir,
+    })
 }
 
-/// Full 4-step automated Ed25519 key generation + password bootstrap + `~/.ssh/config` registration + passwordless verification.
+/// Restores a soft-deleted server (its `~/.ssh/config` Host block + exclusive keys) from trash.
+pub async fn restore_server_from_trash(trash_dir: &Path) -> Result<String, String> {
+    let home = user_home_dir();
+    restore_server_from_trash_in(trash_dir, &home.join(".ssh").join("config")).await
+}
+
+async fn restore_server_from_trash_in(
+    trash_dir: &Path,
+    config_path: &Path,
+) -> Result<String, String> {
+    let manifest_path = trash_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("无法读取回收站备份清单: {}", e))?;
+    let manifest: TrashManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("回收站清单格式无效: {}", e))?;
+
+    // 1. Restore moved private/public key files
+    for (orig_path_str, fname) in &manifest.moved_keys {
+        let src = trash_dir.join(fname);
+        let dst = PathBuf::from(orig_path_str);
+        if src.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::rename(&src, &dst).is_err() {
+                fs::copy(&src, &dst)
+                    .map_err(|e| format!("恢复密钥 {} 失败: {}", dst.display(), e))?;
+                let _ = fs::remove_file(&src);
+            }
+            let is_pub = fname.ends_with(".pub");
+            set_unix_mode(&dst, if is_pub { 0o644 } else { 0o600 });
+            if !is_pub {
+                let _ = silent_cmd("ssh-add").arg(&dst).output().await;
+            }
+        }
+    }
+
+    // 2. Re-insert Host block into ~/.ssh/config if not already present
+    let existing = fs::read_to_string(config_path).unwrap_or_default();
+    if !manifest.removed_block_text.trim().is_empty()
+        && !host_alias_exists_in_config(&existing, &manifest.alias)
+    {
+        let mut out = existing.trim_end().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(manifest.removed_block_text.trim_matches('\n'));
+        out.push('\n');
+        write_file_mode_600(config_path, &out)
+            .map_err(|e| format!("恢复 ~/.ssh/config 失败: {}", e))?;
+    }
+
+    let _ = fs::remove_dir_all(trash_dir);
+    Ok(manifest.alias)
+}
+
+async fn remove_remote_authorized_key_line(
+    handle: &SshHandle,
+    pub_openssh_line: &str,
+) -> Result<(), String> {
+    let escaped = pub_openssh_line.replace('\'', "'\\''");
+    let cmd = format!(
+        "if [ -f ~/.ssh/authorized_keys ]; then \
+           umask 077 && tmp=$(mktemp ~/.ssh/authorized_keys.prism.XXXXXX) && \
+           (grep -vxF '{line}' ~/.ssh/authorized_keys > \"$tmp\" || true) && \
+           mv -f \"$tmp\" ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys; \
+         fi && echo REMOTE_KEY_REMOVED",
+        line = escaped
+    );
+    let (_tx, rx) = watch::channel(false);
+    let out = run_remote(handle, &cmd, 12, rx).await?;
+    if out.stdout.contains("REMOTE_KEY_REMOVED") {
+        Ok(())
+    } else {
+        Err("远端公钥移除未返回成功确认".into())
+    }
+}
+
+/// Full 4-step automated Ed25519 key generation + password/keyboard-interactive/.pem bootstrap +
+/// passwordless verification + `~/.ssh/config` registration.
 pub async fn provision_new_server_pipeline<F>(
     mut req: ProvisionRequest,
     mut on_step: F,
@@ -351,8 +517,14 @@ where
     if req.user.is_empty() {
         req.user = "root".to_string();
     }
-    if req.password.is_empty() {
-        return Err("请填写服务器一次性登录密码以自动部署公钥".to_string());
+    match &req.auth {
+        ProvisionAuth::Password(p) if p.is_empty() => {
+            return Err("请填写服务器一次性登录密码以自动部署公钥".to_string());
+        }
+        ProvisionAuth::PrivateKeyFile { path, .. } if path.trim().is_empty() => {
+            return Err("请填写 .pem / 私钥文件路径".to_string());
+        }
+        _ => {}
     }
 
     let home = user_home_dir();
@@ -362,7 +534,7 @@ where
 
     let config_path = ssh_dir.join("config");
     let existing_cfg = fs::read_to_string(&config_path).unwrap_or_default();
-    if host_alias_exists_in_config(&existing_cfg, &req.alias) {
+    if !req.replace_existing && host_alias_exists_in_config(&existing_cfg, &req.alias) {
         return Err(format!(
             "~/.ssh/config 中已存在同名别名 `{}`，请换一个别名或先删除旧节点",
             req.alias
@@ -405,27 +577,32 @@ where
         .map_err(|e| format!("写入公钥文件 {:?} 失败: {}", pub_path, e))?;
     set_unix_mode(&pub_path, 0o644);
 
-    // ── Step 2/4: Connect with password & deploy public key to `~/.ssh/authorized_keys` ──
-    on_step(
-        2,
-        format!(
+    // ── Step 2/4: Connect via password / keyboard-interactive / .pem & deploy public key ──
+    let step2_msg = match &req.auth {
+        ProvisionAuth::Password(_) => format!(
             "第 2/4 步：正在通过密码登录 {}:{} 并部署免密公钥...",
             req.hostname, req.port
         ),
-    );
+        ProvisionAuth::PrivateKeyFile { .. } => format!(
+            "第 2/4 步：正在通过已有密钥文件登录 {}:{} 并部署专属免密公钥...",
+            req.hostname, req.port
+        ),
+    };
+    on_step(2, step2_msg);
 
-    let deploy_res = deploy_pubkey_with_password(
+    let deploy_res = deploy_pubkey_with_auth(
         &req.hostname,
         req.port,
         &req.user,
-        &req.password,
+        &req.auth,
+        &home,
         &pub_openssh_line,
         req.install_vendor_key.as_ref(),
     )
     .await;
 
-    // Immediately scrub password from memory regardless of outcome
-    scrub_string(&mut req.password);
+    // Immediately scrub secret credentials from memory regardless of outcome
+    req.auth.scrub();
 
     if let Err(err) = deploy_res {
         // Rollback newly created orphan key files on failure
@@ -435,8 +612,6 @@ where
     }
 
     // ── Step 3/4: Verify passwordless public-key login BEFORE writing `~/.ssh/config` ──
-    // Verifying first ensures the 2s config watcher never picks up a half-provisioned node,
-    // and failures roll back cleanly without leaving stale config entries.
     on_step(
         3,
         "第 3/4 步：正在校验新私钥免密直连（验证通过后才会写入本机配置）...".to_string(),
@@ -449,7 +624,7 @@ where
         return Err(format!("{}（已自动清理本机临时密钥，可直接重试）", err));
     }
 
-    // ── Step 4/4: Append Host block to `~/.ssh/config` & register with ssh-agent ──
+    // ── Step 4/4: Write Host block to `~/.ssh/config` & register with ssh-agent ──
     on_step(
         4,
         "第 4/4 步：正在写入本机 ~/.ssh/config 并接入实时监控面板...".to_string(),
@@ -467,17 +642,21 @@ where
 
     // Re-read config right before writing so concurrent edits are preserved.
     let latest_cfg = fs::read_to_string(&config_path).unwrap_or_else(|_| existing_cfg.clone());
-    if host_alias_exists_in_config(&latest_cfg, &req.alias) {
+    let base_cfg = if req.replace_existing && host_alias_exists_in_config(&latest_cfg, &req.alias) {
+        remove_host_block_from_config(&latest_cfg, &req.alias)
+    } else if host_alias_exists_in_config(&latest_cfg, &req.alias) {
         let _ = fs::remove_file(&priv_path);
         let _ = fs::remove_file(&pub_path);
         return Err(format!(
             "~/.ssh/config 中已存在同名别名 `{}`，已回滚临时密钥",
             req.alias
         ));
-    }
+    } else {
+        latest_cfg
+    };
 
     let new_cfg = append_host_block_to_config(
-        &latest_cfg,
+        &base_cfg,
         &req.alias,
         &req.hostname,
         req.port,
@@ -497,11 +676,12 @@ where
     Ok((req.alias.clone(), priv_path))
 }
 
-async fn deploy_pubkey_with_password(
+async fn deploy_pubkey_with_auth(
     hostname: &str,
     port: u16,
     user: &str,
-    password: &str,
+    auth: &ProvisionAuth,
+    home_dir: &Path,
     pub_openssh_line: &str,
     vendor_key: Option<&(String, String)>,
 ) -> Result<(), String> {
@@ -522,19 +702,55 @@ async fn deploy_pubkey_with_password(
             format!("无法连接到 {}:{}: {}", hostname, port, e)
         })?;
 
-    let auth_res = tokio::time::timeout(
-        Duration::from_secs(10),
-        session.authenticate_password(user, password),
-    )
-    .await
-    .map_err(|_| "SSH 密码认证响应超时".to_string())?
-    .map_err(|e| format!("SSH 密码认证出错: {}", e))?;
-
-    if !auth_res.success() {
-        return Err(format!(
-            "密码认证被拒绝 ({}@{})，请核对用户名/密码，或确认远端 sshd 允许密码登录",
-            user, hostname
-        ));
+    match auth {
+        ProvisionAuth::Password(password) => {
+            authenticate_password_or_kbd_interactive(&mut session, user, password, hostname)
+                .await?;
+        }
+        ProvisionAuth::PrivateKeyFile { path, passphrase } => {
+            let resolved = expand_tilde_path(path, home_dir);
+            if !resolved.exists() {
+                return Err(format!(
+                    "找不到指定的私钥文件: {}（请检查文件路径是否正确）",
+                    resolved.display()
+                ));
+            }
+            let pass_opt = (!passphrase.is_empty()).then_some(passphrase.as_str());
+            let secret_key = load_secret_key(&resolved, pass_opt).map_err(|e| {
+                format!(
+                    "无法读取私钥文件 {}（如文件已加密请填写密钥口令）: {}",
+                    resolved.display(),
+                    e
+                )
+            })?;
+            let rsa_hash = session
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let hash_for_key = if secret_key.algorithm().is_rsa() {
+                rsa_hash
+            } else {
+                None
+            };
+            let key_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                session.authenticate_publickey(
+                    user,
+                    PrivateKeyWithHashAlg::new(Arc::new(secret_key), hash_for_key),
+                ),
+            )
+            .await
+            .map_err(|_| "SSH 密钥认证响应超时".to_string())?
+            .map_err(|e| format!("SSH 密钥认证出错: {}", e))?;
+            if !key_res.success() {
+                return Err(format!(
+                    "密钥认证被拒绝 ({}@{})，请核对 .pem 私钥文件与用户名是否匹配",
+                    user, hostname
+                ));
+            }
+        }
     }
 
     // Safe single-quote escaping for POSIX sh
@@ -576,6 +792,74 @@ async fn deploy_pubkey_with_password(
             "远端写入 ~/.ssh/authorized_keys 未返回成功确认: {}",
             output.trim()
         ))
+    }
+}
+
+/// Authenticates with `password`, automatically falling back to `keyboard-interactive`
+/// (common on CentOS / RHEL / PAM-configured cloud servers) when advertised by sshd.
+async fn authenticate_password_or_kbd_interactive(
+    session: &mut russh::client::Handle<SshClientHandler>,
+    user: &str,
+    password: &str,
+    hostname: &str,
+) -> Result<(), String> {
+    let auth_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.authenticate_password(user, password),
+    )
+    .await
+    .map_err(|_| "SSH 密码认证响应超时".to_string())?
+    .map_err(|e| format!("SSH 密码认证出错: {}", e))?;
+
+    match auth_res {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure {
+            remaining_methods, ..
+        } => {
+            let allows_pwd = remaining_methods.contains(&MethodKind::Password);
+            let allows_kbd = remaining_methods.contains(&MethodKind::KeyboardInteractive);
+
+            if allows_kbd {
+                let mut kbd = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    session.authenticate_keyboard_interactive_start(user, None),
+                )
+                .await
+                .map_err(|_| "SSH keyboard-interactive 认证超时".to_string())?
+                .map_err(|e| format!("SSH keyboard-interactive 认证出错: {}", e))?;
+
+                for _ in 0..4 {
+                    match kbd {
+                        KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                        KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                            let answers: Vec<String> = prompts
+                                .iter()
+                                .map(|_| password.to_string())
+                                .collect();
+                            kbd = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                session.authenticate_keyboard_interactive_respond(answers),
+                            )
+                            .await
+                            .map_err(|_| "SSH keyboard-interactive 响应超时".to_string())?
+                            .map_err(|e| format!("SSH keyboard-interactive 响应出错: {}", e))?;
+                        }
+                    }
+                }
+            }
+
+            if !allows_pwd && !allows_kbd {
+                return Err(format!(
+                    "[PASSWORD_AUTH_DISABLED] 服务器 {} 已关闭密码登录（仅支持密钥认证），请改用 .pem 密钥文件方式配对",
+                    hostname
+                ));
+            }
+            Err(format!(
+                "密码认证被拒绝 ({}@{})，请核对用户名与密码",
+                user, hostname
+            ))
+        }
     }
 }
 
@@ -688,8 +972,14 @@ pub fn host_alias_exists_in_config(content: &str, alias: &str) -> bool {
 
 /// Surgically remove a `Host <alias>` block (and its attached leading comment lines) from `~/.ssh/config`.
 pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> String {
+    extract_and_remove_host_block(content, target_alias).0
+}
+
+/// Returns `(updated_config, removed_block_text)` so Undo can restore the exact deleted block.
+pub fn extract_and_remove_host_block(content: &str, target_alias: &str) -> (String, String) {
     let lines: Vec<&str> = content.lines().collect();
     let mut keep = vec![true; lines.len()];
+    let mut extracted = String::new();
 
     let mut i = 0;
     while i < lines.len() {
@@ -704,7 +994,6 @@ pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> Strin
 
                     if aliases.contains(&target_alias) {
                         if aliases.len() > 1 {
-                            // Multi-alias line `Host foo bar`: rewrite header keeping remaining aliases
                             let remaining: Vec<&str> = aliases
                                 .into_iter()
                                 .filter(|a| *a != target_alias)
@@ -718,10 +1007,9 @@ pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> Strin
                                     out.push('\n');
                                 }
                             }
-                            return out;
+                            return (out, String::new());
                         }
 
-                        // Find end of this Host block (up to next `Host ` / `Match ` or EOF)
                         let mut end = i + 1;
                         while end < lines.len() {
                             let t = lines[end].trim();
@@ -737,7 +1025,6 @@ pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> Strin
                             end += 1;
                         }
 
-                        // Do not eat trailing comments that belong to the NEXT Host block!
                         let mut block_end = end;
                         while block_end > i + 1 {
                             let prev_line = lines[block_end - 1].trim();
@@ -748,20 +1035,25 @@ pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> Strin
                             }
                         }
 
-                        // Include immediately preceding comment lines attached to this Host block
                         let mut block_start = i;
                         while block_start > 0 {
                             let prev = lines[block_start - 1].trim();
                             if prev.starts_with('#') && i > 0 {
-                                // Stop if we hit file-top header comments separated before first Host
                                 block_start -= 1;
                             } else {
                                 break;
                             }
                         }
-                        // Also drop one preceding blank separator line if present
+                        let extract_start = block_start;
                         if block_start > 0 && lines[block_start - 1].trim().is_empty() {
                             block_start -= 1;
+                        }
+                        if extract_start < block_end {
+                            if !extracted.is_empty() {
+                                extracted.push('\n');
+                            }
+                            extracted.push_str(&lines[extract_start..block_end].join("\n"));
+                            extracted.push('\n');
                         }
 
                         for slot in &mut keep[block_start..block_end] {
@@ -790,7 +1082,7 @@ pub fn remove_host_block_from_config(content: &str, target_alias: &str) -> Strin
         out.push_str(line);
         out.push('\n');
     }
-    out
+    (out, extracted)
 }
 
 pub fn append_host_block_to_config(
@@ -969,13 +1261,369 @@ Host default-key-srv
             hostname: "1.2.3.4".into(),
             port: 22,
             user: "root".into(),
-            password: "SuperSecretPassword!".into(),
+            auth: ProvisionAuth::Password("SuperSecretPassword!".into()),
             comment_note: String::new(),
             install_vendor_key: None,
+            replace_existing: false,
         };
         let dbg = format!("{:?}", req);
         assert!(!dbg.contains("SuperSecretPassword!"));
         assert!(dbg.contains("[REDACTED]"));
+
+        let req_key = ProvisionRequest {
+            alias: "demo2".into(),
+            hostname: "1.2.3.4".into(),
+            port: 22,
+            user: "ubuntu".into(),
+            auth: ProvisionAuth::PrivateKeyFile {
+                path: "/tmp/aws.pem".into(),
+                passphrase: "PemSecretPass!".into(),
+            },
+            comment_note: String::new(),
+            install_vendor_key: None,
+            replace_existing: true,
+        };
+        let dbg_key = format!("{:?}", req_key);
+        assert!(!dbg_key.contains("PemSecretPass!"));
+        assert!(dbg_key.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn test_trash_manifest_undo_restores_block_and_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "prismdock_trash_undo_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let ssh_dir = tmp.join(".ssh");
+        let trash_dir = ssh_dir.join(".rs-monitor-trash").join("test_undo");
+        fs::create_dir_all(&trash_dir).unwrap();
+
+        let cfg_path = ssh_dir.join("config");
+        let orig_key = ssh_dir.join("id_ed25519_demo_node");
+        let initial_cfg = "\
+Host keep-me
+    HostName 10.0.0.1
+    User root
+
+# ── Demo node ──
+Host demo-node
+    HostName 10.0.0.9
+    Port 2222
+    User ubuntu
+    IdentityFile ~/.ssh/id_ed25519_demo_node
+";
+        let (after_remove, extracted) = extract_and_remove_host_block(initial_cfg, "demo-node");
+        assert!(!after_remove.contains("demo-node"));
+        assert!(extracted.contains("Host demo-node"));
+
+        // Simulate another host added before user clicks Undo
+        let modified_cfg = format!("{}\nHost newly-added\n    HostName 10.0.0.2\n", after_remove);
+        fs::write(&cfg_path, &modified_cfg).unwrap();
+        fs::write(trash_dir.join("id_ed25519_demo_node"), "MOCK_PRIVATE_KEY").unwrap();
+
+        let manifest = TrashManifest {
+            alias: "demo-node".into(),
+            removed_block_text: extracted,
+            moved_keys: vec![(
+                orig_key.display().to_string(),
+                "id_ed25519_demo_node".into(),
+            )],
+        };
+        fs::write(
+            trash_dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let restored = restore_server_from_trash_in(&trash_dir, &cfg_path)
+            .await
+            .unwrap();
+        assert_eq!(restored, "demo-node");
+        assert!(orig_key.exists());
+        assert_eq!(fs::read_to_string(&orig_key).unwrap(), "MOCK_PRIVATE_KEY");
+        let final_cfg = fs::read_to_string(&cfg_path).unwrap();
+        assert!(final_cfg.contains("Host keep-me"));
+        assert!(final_cfg.contains("Host newly-added"));
+        assert!(final_cfg.contains("Host demo-node"));
+        assert!(!trash_dir.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockAuthPolicy {
+        PasswordDisabledOnlyKey,
+        PasswordOnly,
+        KeyboardInteractiveOnly,
+        PemKeyOnly,
+    }
+
+    struct MockSshServer {
+        policy: MockAuthPolicy,
+        expected_pubkey_openssh: Option<String>,
+    }
+
+    struct MockSshHandler {
+        policy: MockAuthPolicy,
+        expected_pubkey_openssh: Option<String>,
+    }
+
+    impl russh::server::Server for MockSshServer {
+        type Handler = MockSshHandler;
+        fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> MockSshHandler {
+            MockSshHandler {
+                policy: self.policy,
+                expected_pubkey_openssh: self.expected_pubkey_openssh.clone(),
+            }
+        }
+    }
+
+    impl russh::server::Handler for MockSshHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            match self.policy {
+                MockAuthPolicy::PasswordDisabledOnlyKey | MockAuthPolicy::PemKeyOnly => {
+                    Ok(russh::server::Auth::Reject {
+                        proceed_with_methods: Some(russh::MethodSet::from(
+                            &[MethodKind::PublicKey][..],
+                        )),
+                        partial_success: false,
+                    })
+                }
+                MockAuthPolicy::KeyboardInteractiveOnly => Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: Some(russh::MethodSet::from(
+                        &[MethodKind::KeyboardInteractive][..],
+                    )),
+                    partial_success: false,
+                }),
+                MockAuthPolicy::PasswordOnly => {
+                    if password == "right-pass" {
+                        Ok(russh::server::Auth::Accept)
+                    } else {
+                        Ok(russh::server::Auth::Reject {
+                            proceed_with_methods: Some(russh::MethodSet::from(
+                                &[MethodKind::Password][..],
+                            )),
+                            partial_success: false,
+                        })
+                    }
+                }
+            }
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if !matches!(self.policy, MockAuthPolicy::KeyboardInteractiveOnly) {
+                return Ok(russh::server::Auth::reject());
+            }
+            match response {
+                None => Ok(russh::server::Auth::Partial {
+                    name: std::borrow::Cow::Borrowed("PAM"),
+                    instructions: std::borrow::Cow::Borrowed("Enter password"),
+                    prompts: std::borrow::Cow::Borrowed(&[(
+                        std::borrow::Cow::Borrowed("Password: "),
+                        false,
+                    )]),
+                }),
+                Some(mut resp) => {
+                    let ans = resp
+                        .next()
+                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                        .unwrap_or_default();
+                    if ans == "kbd-secret" {
+                        Ok(russh::server::Auth::Accept)
+                    } else {
+                        Ok(russh::server::Auth::reject())
+                    }
+                }
+            }
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if matches!(self.policy, MockAuthPolicy::PemKeyOnly) {
+                if let Some(ref expected) = self.expected_pubkey_openssh {
+                    if key.public_key.to_openssh().ok().as_deref() == Some(expected.as_str()) {
+                        return Ok(russh::server::Auth::Accept);
+                    }
+                }
+            }
+            Ok(russh::server::Auth::reject())
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            session.data(channel, b"RSMON_PUBKEY_OK\n".as_slice())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+
+    async fn spawn_mock_ssh(
+        policy: MockAuthPolicy,
+        expected_pubkey_openssh: Option<String>,
+    ) -> (u16, tokio::task::AbortHandle) {
+        use russh::server::Server as _;
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let mut cfg = russh::server::Config::default();
+        cfg.keys.push(host_key);
+        cfg.auth_rejection_time = Duration::from_millis(20);
+        cfg.auth_rejection_time_initial = Some(Duration::from_millis(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = MockSshServer {
+            policy,
+            expected_pubkey_openssh,
+        };
+        let join = tokio::spawn(async move {
+            let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+        });
+        (port, join.abort_handle())
+    }
+
+    #[tokio::test]
+    async fn test_provisioning_auth_modes_and_failure_scenarios() {
+        use crate::onboarding::{translate_provision_error, FriendlyErrorAction};
+        use crate::ssh_host_key::known_hosts_path;
+
+        let home = user_home_dir();
+        let kh = known_hosts_path();
+
+        // 1. Closed port -> connection refused -> translated as security group / port unreachable
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let err_closed = deploy_pubkey_with_auth(
+            "127.0.0.1",
+            closed_port,
+            "root",
+            &ProvisionAuth::Password("any".into()),
+            &home,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock",
+            None,
+        )
+        .await
+        .unwrap_err();
+        let f_closed = translate_provision_error(&err_closed);
+        assert_eq!(f_closed.action, FriendlyErrorAction::OpenCloudGuide);
+
+        // 2. Password auth disabled (only publickey) -> SwitchToPemKey
+        let (p_nopwd, h_nopwd) = spawn_mock_ssh(MockAuthPolicy::PasswordDisabledOnlyKey, None).await;
+        let err_nopwd = deploy_pubkey_with_auth(
+            "127.0.0.1",
+            p_nopwd,
+            "ubuntu",
+            &ProvisionAuth::Password("any".into()),
+            &home,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock",
+            None,
+        )
+        .await
+        .unwrap_err();
+        h_nopwd.abort();
+        let _ = remove_known_hosts_entries("127.0.0.1", p_nopwd, &kh).await;
+        assert!(err_nopwd.contains("[PASSWORD_AUTH_DISABLED]"), "{}", err_nopwd);
+        assert_eq!(
+            translate_provision_error(&err_nopwd).action,
+            FriendlyErrorAction::SwitchToPemKey
+        );
+
+        // 3. Wrong password -> friendly message noting inputs preserved
+        let (p_wrong, h_wrong) = spawn_mock_ssh(MockAuthPolicy::PasswordOnly, None).await;
+        let err_wrong = deploy_pubkey_with_auth(
+            "127.0.0.1",
+            p_wrong,
+            "root",
+            &ProvisionAuth::Password("bad-pass".into()),
+            &home,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock",
+            None,
+        )
+        .await
+        .unwrap_err();
+        h_wrong.abort();
+        let _ = remove_known_hosts_entries("127.0.0.1", p_wrong, &kh).await;
+        assert!(
+            translate_provision_error(&err_wrong)
+                .title
+                .contains("账号或密码不正确"),
+            "{}",
+            err_wrong
+        );
+
+        // 4. Keyboard-interactive-only server -> succeeds seamlessly!
+        let (p_kbd, h_kbd) = spawn_mock_ssh(MockAuthPolicy::KeyboardInteractiveOnly, None).await;
+        let ok_kbd = deploy_pubkey_with_auth(
+            "127.0.0.1",
+            p_kbd,
+            "root",
+            &ProvisionAuth::Password("kbd-secret".into()),
+            &home,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock",
+            None,
+        )
+        .await;
+        h_kbd.abort();
+        let _ = remove_known_hosts_entries("127.0.0.1", p_kbd, &kh).await;
+        assert!(ok_kbd.is_ok(), "keyboard-interactive failed: {:?}", ok_kbd);
+
+        // 5. Existing .pem private key file -> authenticates & deploys key seamlessly!
+        let tmp_pem = std::env::temp_dir().join(format!(
+            "prismdock_test_pem_{}.pem",
+            std::process::id()
+        ));
+        let pem_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pem_pub = pem_key.public_key().to_openssh().unwrap();
+        pem_key.write_openssh_file(&tmp_pem, LineEnding::LF).unwrap();
+
+        let (p_pem, h_pem) = spawn_mock_ssh(MockAuthPolicy::PemKeyOnly, Some(pem_pub)).await;
+        let ok_pem = deploy_pubkey_with_auth(
+            "127.0.0.1",
+            p_pem,
+            "ec2-user",
+            &ProvisionAuth::PrivateKeyFile {
+                path: tmp_pem.display().to_string(),
+                passphrase: String::new(),
+            },
+            &home,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock",
+            None,
+        )
+        .await;
+        h_pem.abort();
+        let _ = fs::remove_file(&tmp_pem);
+        let _ = remove_known_hosts_entries("127.0.0.1", p_pem, &kh).await;
+        assert!(ok_pem.is_ok(), ".pem auth failed: {:?}", ok_pem);
     }
 
     #[test]

@@ -31,7 +31,9 @@ use crate::ssh_host_key::{
     known_hosts_path, lookup_target_for_hop, prefer_known_host_key_algorithms,
     remove_known_hosts_entries,
 };
-use crate::ssh_manage::{execute_server_deletion, provision_new_server_pipeline};
+use crate::ssh_manage::{
+    execute_server_deletion, provision_new_server_pipeline, restore_server_from_trash,
+};
 use crate::storage::HistoryStore;
 use crate::tray::{PlatformTrayHandle, TrayNodeSummary};
 use crate::vendor::{AppMode, CustomerBinding, OperatorProfile, VendorRuntimeState};
@@ -388,7 +390,15 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         }
                     });
                 }
-                BackendCommand::DeleteServer { alias } => {
+                BackendCommand::DeleteServer {
+                    alias,
+                    remove_remote_key,
+                } => {
+                    let remote_sess = if remove_remote_key {
+                        sessions.read().await.get(&alias).cloned()
+                    } else {
+                        None
+                    };
                     if let Some(task) = node_tasks.remove(&alias) {
                         task.abort.abort();
                     }
@@ -396,7 +406,11 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     tray_stats.write().await.remove(&alias);
                     sessions.write().await.remove(&alias);
 
-                    let del_res = execute_server_deletion(&alias).await;
+                    let del_res = execute_server_deletion(
+                        &alias,
+                        remote_sess.as_ref().map(|e| e.handle.as_ref()),
+                    )
+                    .await;
                     let mut tx_ev = event_tx.clone();
                     let _ = tx_ev
                         .send(BackendEvent::ServerDeleted {
@@ -405,6 +419,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         })
                         .await;
 
+                    ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
                     sync_nodes_incremental(
                         &mut node_tasks,
                         &event_tx,
@@ -418,6 +433,29 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     )
                     .await;
                     update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
+                }
+                BackendCommand::UndoDeleteServer { trash_dir } => {
+                    let res = restore_server_from_trash(&trash_dir).await;
+                    let restored_alias = res.as_ref().ok().cloned();
+                    let _ = event_tx
+                        .send(BackendEvent::ServerRestored { result: res })
+                        .await;
+                    if restored_alias.is_some() {
+                        ssh_config_snapshot = std::fs::read(&ssh_config_path).ok();
+                        sync_nodes_incremental(
+                            &mut node_tasks,
+                            &event_tx,
+                            &docker_clients,
+                            &tray_stats,
+                            &tray_handle,
+                            &sessions,
+                            &vendor_state,
+                            restored_alias.as_deref().or(active_alias.as_deref()),
+                            headless_verify,
+                        )
+                        .await;
+                        update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
+                    }
                 }
                 BackendCommand::UpdateAlertSettings(new_cfg) => {
                     if let Err(e) = new_cfg.save() {
