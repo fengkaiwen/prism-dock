@@ -179,6 +179,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
 
         let mut node_tasks: HashMap<String, NodeTask> = HashMap::new();
         let mut active_alias: Option<String> = None;
+        let mut window_visible = true;
         let mut active_log_abort: Option<tokio::task::AbortHandle> = None;
         let (relay_target_tx, relay_target_rx) = watch::channel::<Option<(String, u16)>>(None);
         let mut relay_task_abort: Option<tokio::task::AbortHandle> = None;
@@ -195,6 +196,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
             &sessions,
             &vendor_state,
             active_alias.as_deref(),
+            window_visible,
             headless_verify,
         )
         .await;
@@ -251,6 +253,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                             &sessions,
                             &vendor_state,
                             active_alias.as_deref(),
+                            window_visible,
                             headless_verify,
                         )
                         .await;
@@ -274,6 +277,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &sessions,
                         &vendor_state,
                         active_alias.as_deref(),
+                        window_visible,
                         headless_verify,
                     )
                     .await;
@@ -285,10 +289,29 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &node_tasks,
                         &vendor_state,
                         active_alias.as_deref(),
+                        window_visible,
                         headless_verify,
                     )
                     .await;
                     update_relay_target(&relay_target_tx, &node_tasks, active_alias.as_deref());
+                }
+                BackendCommand::SetWindowVisible(vis) => {
+                    if window_visible != vis {
+                        window_visible = vis;
+                        tracing::info!(
+                            "窗口可见性变更: {}（{}）",
+                            if vis { "已显示" } else { "已隐藏至托盘" },
+                            if vis { "恢复常规采集" } else { "所有节点自动降频至 60s 巡检" }
+                        );
+                        apply_fleet_polling_modes(
+                            &node_tasks,
+                            &vendor_state,
+                            active_alias.as_deref(),
+                            window_visible,
+                            headless_verify,
+                        )
+                        .await;
+                    }
                 }
                 BackendCommand::ReconnectNode { alias } => {
                     if let Some(task) = node_tasks.get(&alias) {
@@ -429,6 +452,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &sessions,
                         &vendor_state,
                         active_alias.as_deref(),
+                        window_visible,
                         headless_verify,
                     )
                     .await;
@@ -451,6 +475,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                             &sessions,
                             &vendor_state,
                             restored_alias.as_deref().or(active_alias.as_deref()),
+                            window_visible,
                             headless_verify,
                         )
                         .await;
@@ -516,6 +541,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &node_tasks,
                         &vendor_state,
                         active_alias.as_deref(),
+                        window_visible,
                         headless_verify,
                     )
                     .await;
@@ -543,6 +569,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                         &node_tasks,
                         &vendor_state,
                         active_alias.as_deref(),
+                        window_visible,
                         headless_verify,
                     )
                     .await;
@@ -846,6 +873,7 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                                     &sessions,
                                     &vendor_state,
                                     Some(&customer_id),
+                                    window_visible,
                                     headless_verify,
                                 )
                                 .await;
@@ -1516,10 +1544,14 @@ async fn desired_polling_mode(
     alias: &str,
     vendor_state: &SharedVendorState,
     active_alias: Option<&str>,
+    window_visible: bool,
     headless_verify: bool,
 ) -> NodePollingMode {
     if headless_verify {
         return NodePollingMode::Realtime;
+    }
+    if !window_visible {
+        return NodePollingMode::LowFreq;
     }
     let vs = vendor_state.read().await;
     let use_fleet_lowfreq = vs.mode == AppMode::Operator
@@ -1542,10 +1574,18 @@ async fn apply_fleet_polling_modes(
     node_tasks: &HashMap<String, NodeTask>,
     vendor_state: &SharedVendorState,
     active_alias: Option<&str>,
+    window_visible: bool,
     headless_verify: bool,
 ) {
     for (alias, task) in node_tasks {
-        let target = desired_polling_mode(alias, vendor_state, active_alias, headless_verify).await;
+        let target = desired_polling_mode(
+            alias,
+            vendor_state,
+            active_alias,
+            window_visible,
+            headless_verify,
+        )
+        .await;
         if *task.polling_mode.borrow() != target {
             let _ = task.polling_mode.send(target);
         }
@@ -1591,6 +1631,7 @@ async fn sync_nodes_incremental(
     sessions: &SharedSessions,
     vendor_state: &SharedVendorState,
     active_alias: Option<&str>,
+    window_visible: bool,
     headless_verify: bool,
 ) {
     let servers = discover_servers_from_default();
@@ -1642,8 +1683,14 @@ async fn sync_nodes_incremental(
             );
         }
         let (wake_tx, wake_rx) = watch::channel(0u64);
-        let init_mode =
-            desired_polling_mode(&alias, vendor_state, active_alias, headless_verify).await;
+        let init_mode = desired_polling_mode(
+            &alias,
+            vendor_state,
+            active_alias,
+            window_visible,
+            headless_verify,
+        )
+        .await;
         let (mode_tx, mode_rx) = watch::channel(init_mode);
         let tx_clone = event_tx.clone();
         let dc_clone = docker_clients.clone();

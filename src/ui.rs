@@ -598,6 +598,9 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::NoOp => Task::none(),
         Message::WindowOpened(id) => {
             state.main_window = Some(id);
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::SetWindowVisible(true));
+            }
             #[cfg(target_os = "windows")]
             {
                 win32_frameless::attach_resize_hook(id)
@@ -610,6 +613,9 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::WindowCloseRequested(id) => {
             if state.main_window == Some(id) {
                 state.main_window = None;
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::SetWindowVisible(false));
+                }
             }
             window::close(id)
         }
@@ -647,6 +653,9 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         }
         Message::TrafficCloseClicked => {
             if let Some(id) = state.main_window.take() {
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::SetWindowVisible(false));
+                }
                 window::close(id)
             } else {
                 Task::none()
@@ -2321,10 +2330,16 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
         }
         BackendEvent::TrayToggleWindow => {
             if let Some(id) = state.main_window.take() {
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::SetWindowVisible(false));
+                }
                 window::close(id)
             } else {
                 let (id, open_task) = window::open(build_transparent_window_settings());
                 state.main_window = Some(id);
+                if let Some(ref tx) = state.cmd_tx {
+                    let _ = tx.send(BackendCommand::SetWindowVisible(true));
+                }
                 open_task.map(Message::WindowOpened)
             }
         }

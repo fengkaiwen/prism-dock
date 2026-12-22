@@ -603,6 +603,9 @@ pub enum BackendCommand {
     SetActiveNode {
         alias: Option<String>,
     },
+    /// Notifies backend whether the main GUI window is visible; when hidden to tray, all nodes
+    /// automatically switch to 60s low-frequency health patrol to minimize remote CPU/bandwidth.
+    SetWindowVisible(bool),
     ReconnectNode {
         alias: String,
     },

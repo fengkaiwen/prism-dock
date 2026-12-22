@@ -16,9 +16,11 @@ use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
-struct CachedStoppedInspect {
-    state_sig: String,
+struct CachedContainerInspect {
+    state_key: String,
     last_tick: u64,
+    root_pid: Option<u32>,
+    health: Option<String>,
     restart_count: u32,
     exit_code: Option<i64>,
     oom_killed: bool,
@@ -27,16 +29,50 @@ struct CachedStoppedInspect {
     network_mode: Option<String>,
 }
 
+type CachedStatsTuple = (f32, u64, u64, f32, u64, u64, u64, u64);
+
 #[derive(Debug, Default)]
 pub struct DockerCollectorState {
     /// container_id -> (prev_container_cpu_ns, prev_system_cpu_ns)
     prev_cpu: HashMap<String, (u64, u64)>,
+    /// container_id -> last computed (cpu_pct, mem_used, mem_limit, mem_pct, rx, tx, blk_r, blk_w)
+    cached_stats: HashMap<String, CachedStatsTuple>,
     /// container_id -> (cached main process string, cached PID set)
     cached_top: HashMap<String, (String, HashSet<u32>)>,
-    /// container_id -> cached inspect fields for stopped containers (avoids polling them every tick)
-    cached_stopped: HashMap<String, CachedStoppedInspect>,
+    /// container_id -> cached inspect fields for BOTH running and stopped containers keyed by `(id, state_key)`
+    cached_inspect: HashMap<String, CachedContainerInspect>,
     pub tick_count: u64,
     docker_version: Option<String>,
+}
+
+/// Stable cache key from container summary state + health/exit tags, ignoring volatile uptime strings
+/// like `"Up 5 minutes"` so running containers are NOT re-inspected every tick.
+fn container_inspect_cache_key(
+    state: &Option<ContainerSummaryStateEnum>,
+    status: Option<&str>,
+) -> String {
+    let st = status.unwrap_or("");
+    let health_tag = if st.contains("(unhealthy)") {
+        "unhealthy"
+    } else if st.contains("(health: starting)") {
+        "starting"
+    } else if st.contains("(healthy)") {
+        "healthy"
+    } else {
+        "none"
+    };
+    let exited_code = if matches!(
+        state,
+        Some(ContainerSummaryStateEnum::EXITED) | Some(ContainerSummaryStateEnum::DEAD)
+    ) {
+        st.split('(')
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    format!("{:?}|{}|{}", state, health_tag, exited_code)
 }
 
 #[cfg(unix)]
@@ -121,28 +157,35 @@ async fn poll_docker_snapshot_inner(
     };
 
     let curr_tick = state.tick_count;
-    let refresh_top = curr_tick % 3 == 0;
+    // Stats every 2 ticks (~5s), Top processes every 12 ticks (~30s), Inspect cached by (id, state) with 60s refresh!
+    let refresh_stats = curr_tick % 2 == 0;
+    let refresh_top = curr_tick % 12 == 0;
     state.tick_count = curr_tick.wrapping_add(1);
 
-    // Inspect + one-shot Stats + optional Top concurrently across running containers,
-    // plus lazy inspect for stopped containers when their state/status changes or every 12 ticks.
-    let cached_stopped_ref = &state.cached_stopped;
+    let cached_inspect_ref = &state.cached_inspect;
+    let cached_stats_ref = &state.cached_stats;
+    let cached_top_ref = &state.cached_top;
     let futs = summaries.iter().map(|sum| {
         let id = sum.id.clone().unwrap_or_default();
         let is_running = matches!(sum.state, Some(ContainerSummaryStateEnum::RUNNING));
-        let state_sig = format!("{:?}|{}", sum.state, sum.status.as_deref().unwrap_or(""));
-        let need_stopped_inspect = !is_running
-            && !id.is_empty()
-            && match cached_stopped_ref.get(&id) {
+        let state_key = container_inspect_cache_key(&sum.state, sum.status.as_deref());
+        let need_inspect = !id.is_empty()
+            && match cached_inspect_ref.get(&id) {
                 None => true,
-                Some(c) => c.state_sig != state_sig || curr_tick.saturating_sub(c.last_tick) >= 12,
+                Some(c) => c.state_key != state_key || curr_tick.saturating_sub(c.last_tick) >= 24,
             };
+        let need_stats = is_running
+            && !lightweight
+            && (refresh_stats || !cached_stats_ref.contains_key(&id));
+        let need_top = is_running
+            && !lightweight
+            && (refresh_top || !cached_top_ref.contains_key(&id));
         async move {
             if id.is_empty() {
                 return (id, None, None, None);
             }
             if !is_running {
-                if !need_stopped_inspect {
+                if !need_inspect {
                     return (id, None, None, None);
                 }
                 let ins = tokio::time::timeout(
@@ -155,20 +198,50 @@ async fn poll_docker_snapshot_inner(
                 return (id, ins, None, None);
             }
             if lightweight {
-                return (id, None, None, None);
+                if !need_inspect {
+                    return (id, None, None, None);
+                }
+                let ins = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    docker.inspect_container(&id, None),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                return (id, ins, None, None);
             }
-            let inspect_fut =
-                tokio::time::timeout(std::time::Duration::from_secs(4), docker.inspect_container(&id, None));
-            let stats_opts = StatsOptionsBuilder::new()
-                .stream(false)
-                .one_shot(true)
-                .build();
-            let mut stats_stream = docker.stats(&id, Some(stats_opts));
-            let stats_fut =
-                tokio::time::timeout(std::time::Duration::from_secs(4), stats_stream.next());
 
+            let inspect_fut = async {
+                if need_inspect {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        docker.inspect_container(&id, None),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                } else {
+                    None
+                }
+            };
+            let stats_fut = async {
+                if need_stats {
+                    let stats_opts = StatsOptionsBuilder::new()
+                        .stream(false)
+                        .one_shot(true)
+                        .build();
+                    let mut stats_stream = docker.stats(&id, Some(stats_opts));
+                    tokio::time::timeout(std::time::Duration::from_secs(4), stats_stream.next())
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.ok())
+                } else {
+                    None
+                }
+            };
             let top_fut = async {
-                if refresh_top {
+                if need_top {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(4),
                         docker.top_processes(&id, None),
@@ -181,9 +254,7 @@ async fn poll_docker_snapshot_inner(
                 }
             };
 
-            let (ins_res, st_res, top_res) = tokio::join!(inspect_fut, stats_fut, top_fut);
-            let inspect = ins_res.ok().and_then(|r| r.ok());
-            let stats = st_res.ok().flatten().and_then(|r| r.ok());
+            let (inspect, stats, top_res) = tokio::join!(inspect_fut, stats_fut, top_fut);
             (id, inspect, stats, top_res)
         }
     });
@@ -234,7 +305,7 @@ async fn poll_docker_snapshot_inner(
             .and_then(|hc| hc.network_mode)
             .unwrap_or_else(|| "default".to_string());
 
-        let state_sig = format!("{:?}|{}", sum.state, status_text);
+        let state_key = container_inspect_cache_key(&sum.state, Some(status_text.as_str()));
         let is_running = matches!(sum.state, Some(ContainerSummaryStateEnum::RUNNING));
         let (inspect_opt, stats_opt, top_opt) = detail_map.remove(&id).unwrap_or((None, None, None));
 
@@ -286,33 +357,31 @@ async fn poll_docker_snapshot_inner(
                     };
                 }
             }
-            if !is_running {
-                state.cached_stopped.insert(
-                    id.clone(),
-                    CachedStoppedInspect {
-                        state_sig,
-                        last_tick: curr_tick,
-                        restart_count,
-                        exit_code,
-                        oom_killed,
-                        finished_at,
-                        restart_policy: restart_policy.clone(),
-                        network_mode: Some(network_mode.clone()),
-                    },
-                );
-            } else {
-                state.cached_stopped.remove(&id);
-            }
-        } else if !is_running {
-            if let Some(cached) = state.cached_stopped.get(&id) {
-                restart_count = cached.restart_count;
-                exit_code = cached.exit_code;
-                oom_killed = cached.oom_killed;
-                finished_at = cached.finished_at;
-                restart_policy = cached.restart_policy.clone();
-                if let Some(ref nm) = cached.network_mode {
-                    network_mode = nm.clone();
-                }
+            state.cached_inspect.insert(
+                id.clone(),
+                CachedContainerInspect {
+                    state_key,
+                    last_tick: curr_tick,
+                    root_pid,
+                    health: health.clone(),
+                    restart_count,
+                    exit_code,
+                    oom_killed,
+                    finished_at,
+                    restart_policy: restart_policy.clone(),
+                    network_mode: Some(network_mode.clone()),
+                },
+            );
+        } else if let Some(cached) = state.cached_inspect.get(&id) {
+            root_pid = cached.root_pid;
+            health = cached.health.clone();
+            restart_count = cached.restart_count;
+            exit_code = cached.exit_code;
+            oom_killed = cached.oom_killed;
+            finished_at = cached.finished_at;
+            restart_policy = cached.restart_policy.clone();
+            if let Some(ref nm) = cached.network_mode {
+                network_mode = nm.clone();
             }
         }
 
@@ -334,12 +403,19 @@ async fn poll_docker_snapshot_inner(
         }
         all_container_pids.insert(id.clone(), pid_set);
 
-        // Compute CPU / Mem / Net / BlkIO from one-shot cgroup counters
+        // Compute CPU / Mem / Net / BlkIO from one-shot cgroup counters (cached on intermediate ticks)
         let (cpu_pct, mem_usage_bytes, mem_limit_bytes, mem_pct, net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes) =
-            if let Some(ref st) = stats_opt {
-                compute_container_metrics(&id, st, &mut state.prev_cpu)
-            } else {
+            if !is_running {
                 state.prev_cpu.remove(&id);
+                state.cached_stats.remove(&id);
+                (0.0, 0, 0, 0.0, 0, 0, 0, 0)
+            } else if let Some(ref st) = stats_opt {
+                let metrics = compute_container_metrics(&id, st, &mut state.prev_cpu);
+                state.cached_stats.insert(id.clone(), metrics);
+                metrics
+            } else if let Some(&cached) = state.cached_stats.get(&id) {
+                cached
+            } else {
                 (0.0, 0, 0, 0.0, 0, 0, 0, 0)
             };
 
@@ -387,7 +463,10 @@ async fn poll_docker_snapshot_inner(
     }
 
     let active_ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
-    state.cached_stopped.retain(|k, _| active_ids.contains(k.as_str()));
+    state.cached_inspect.retain(|k, _| active_ids.contains(k.as_str()));
+    state.cached_stats.retain(|k, _| active_ids.contains(k.as_str()));
+    state.cached_top.retain(|k, _| active_ids.contains(k.as_str()));
+    state.prev_cpu.retain(|k, _| active_ids.contains(k.as_str()));
 
     (
         DockerSnapshot {
@@ -772,4 +851,38 @@ pub fn strip_ansi_codes(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_cache_key_ignores_volatile_uptime_but_catches_health_and_exit_changes() {
+        let up1 = container_inspect_cache_key(
+            &Some(ContainerSummaryStateEnum::RUNNING),
+            Some("Up 2 minutes (healthy)"),
+        );
+        let up2 = container_inspect_cache_key(
+            &Some(ContainerSummaryStateEnum::RUNNING),
+            Some("Up 3 hours (healthy)"),
+        );
+        assert_eq!(up1, up2);
+
+        let unhealthy = container_inspect_cache_key(
+            &Some(ContainerSummaryStateEnum::RUNNING),
+            Some("Up 3 hours (unhealthy)"),
+        );
+        assert_ne!(up1, unhealthy);
+
+        let exited_0 = container_inspect_cache_key(
+            &Some(ContainerSummaryStateEnum::EXITED),
+            Some("Exited (0) 2 minutes ago"),
+        );
+        let exited_137 = container_inspect_cache_key(
+            &Some(ContainerSummaryStateEnum::EXITED),
+            Some("Exited (137) 10 seconds ago"),
+        );
+        assert_ne!(exited_0, exited_137);
+    }
 }
