@@ -570,7 +570,10 @@ async fn run_confirmed(sh: &Arc<Shared>, inv: &ToolInvocation, command: Option<&
             if !sh.deps.snapshots.read().await.contains_key(alias) {
                 return (false, format!("找不到服务器别名 `{}`", alias), None);
             }
-            let _ = sh.deps.backend_cmd.send(BackendCommand::DeleteServer { alias: alias.clone() });
+            let _ = sh.deps.backend_cmd.send(BackendCommand::DeleteServer {
+                alias: alias.clone(),
+                remove_remote_key: false,
+            });
             return (true, format!("已提交删除 {}，PrismDock 将刷新服务器列表（结果见界面提示）。", alias), None);
         }
         ToolInvocation::RunShell { alias, timeout_secs, .. } => {

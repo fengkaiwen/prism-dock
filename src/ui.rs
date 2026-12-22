@@ -8,11 +8,16 @@ use crate::model::{
     PortBindingInfo, PortExposureKind, RawHostListeningSocket, ServerConfig, SystemInfo,
     TimelineEvent, MAX_HISTORY_POINTS, MAX_LOG_LINES,
 };
+use crate::onboarding::{
+    parse_smart_ssh_input, translate_connection_error, translate_provision_error, CloudGuideTab,
+    FriendlyErrorAction,
+};
 use crate::quick_fix::{HelpRequestInput, QuickFixPlan};
 use crate::relay::{generate_relay_keypair, RelayTunnelStatus};
 use crate::remote_assist::{AssistStatus, RemoteAssistAuditView};
 use crate::ssh_manage::{
-    analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionRequest,
+    analyze_server_deletion, preview_generated_key_path, DeletionPlan, ProvisionAuth,
+    ProvisionRequest,
 };
 use crate::ssh_worker::start_backend_stream;
 use crate::theme::{with_alpha, GlassPalette, UiPreferences};
@@ -151,15 +156,30 @@ pub struct ActiveLogDrawer {
     pub status_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddAuthTab {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
 #[derive(Debug, Clone)]
 pub struct AddServerModalState {
     pub hostname: String,
     pub port: String,
     pub user: String,
+    pub auth_tab: AddAuthTab,
     pub password: String,
+    pub pem_key_path: String,
+    pub pem_passphrase: String,
     pub alias: String,
     pub alias_manually_edited: bool,
     pub comment_note: String,
+    pub smart_parse_hint: Option<String>,
+    pub show_guide: bool,
+    pub guide_tab: CloudGuideTab,
+    pub show_raw_error: bool,
+    pub re_pair_mode: bool,
     pub is_submitting: bool,
     pub step: u8,
     pub progress_text: String,
@@ -178,10 +198,18 @@ impl Default for AddServerModalState {
             hostname: String::new(),
             port: "22".to_string(),
             user: "root".to_string(),
+            auth_tab: AddAuthTab::Password,
             password: String::new(),
+            pem_key_path: String::new(),
+            pem_passphrase: String::new(),
             alias: String::new(),
             alias_manually_edited: false,
             comment_note: String::new(),
+            smart_parse_hint: None,
+            show_guide: false,
+            guide_tab: CloudGuideTab::Checklist,
+            show_raw_error: false,
+            re_pair_mode: false,
             is_submitting: false,
             step: 0,
             progress_text: String::new(),
@@ -199,6 +227,8 @@ pub enum ActiveOverlay {
     ConfirmDelete {
         alias: String,
         plan: Result<DeletionPlan, String>,
+        node_is_online: bool,
+        remove_remote_key: bool,
         is_deleting: bool,
     },
     AlertSettings(AlertSettingsModalState),
@@ -215,6 +245,25 @@ pub enum ActiveOverlay {
 pub struct ToastBanner {
     pub is_error: bool,
     pub message: String,
+    pub undo_trash_dir: Option<std::path::PathBuf>,
+}
+
+impl ToastBanner {
+    fn info(message: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            message: message.into(),
+            undo_trash_dir: None,
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            message: message.into(),
+            undo_trash_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -416,6 +465,18 @@ pub enum Message {
     OpHelpDingTalkSecretChanged(String),
     OpHelpFeishuUrlChanged(String),
     OpHelpFeishuSecretChanged(String),
+    // Onboarding, .pem import, re-pairing, safer delete & Undo (P5)
+    ToggleHeaderMoreMenu,
+    ToggleOfflineRawError,
+    RePairServer(String),
+    AddFormAuthTabChanged(AddAuthTab),
+    AddFormPemPathChanged(String),
+    AddFormPemPassphraseChanged(String),
+    AddFormToggleGuide,
+    AddFormGuideTabChanged(CloudGuideTab),
+    AddFormToggleRawError,
+    DeleteToggleRemoteKey,
+    UndoDeleteServer(std::path::PathBuf),
 }
 
 pub struct MonitorApp {
@@ -435,6 +496,8 @@ pub struct MonitorApp {
     relay_status: RelayTunnelStatus,
     view_mode: ViewMode,
     view_mode_override: Option<ViewMode>,
+    header_more_open: bool,
+    offline_show_raw_error: bool,
     sidebar_search: String,
     search_query: String,
     log_drawer: Option<ActiveLogDrawer>,
@@ -483,6 +546,8 @@ pub fn boot() -> (MonitorApp, Task<Message>) {
         relay_status: RelayTunnelStatus::Inactive,
         view_mode: initial_view_mode,
         view_mode_override: None,
+        header_more_open: false,
+        offline_show_raw_error: false,
         sidebar_search: String::new(),
         search_query: String::new(),
         log_drawer: None,
@@ -596,6 +661,8 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
         }
         Message::SelectServer(alias) => {
+            state.header_more_open = false;
+            state.offline_show_raw_error = false;
             if let Some(ref tx) = state.cmd_tx {
                 let _ = tx.send(BackendCommand::SetActiveNode {
                     alias: Some(alias.clone()),
@@ -681,10 +748,28 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::AddFormHostnameChanged(v) => {
             if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
                 if !f.is_submitting {
-                    if !f.alias_manually_edited {
-                        f.alias = derive_default_alias(&v);
+                    if let Some(parsed) = parse_smart_ssh_input(&v) {
+                        f.hostname = parsed.hostname.clone();
+                        let mut parts = vec![format!("地址 {}", parsed.hostname)];
+                        if let Some(u) = parsed.user {
+                            parts.push(format!("账号 {}", u));
+                            f.user = u;
+                        }
+                        if let Some(p) = parsed.port {
+                            parts.push(format!("端口 {}", p));
+                            f.port = p.to_string();
+                        }
+                        if !f.alias_manually_edited && !f.re_pair_mode {
+                            f.alias = derive_default_alias(&f.hostname);
+                        }
+                        f.smart_parse_hint = Some(format!("已自动拆分：{}", parts.join(" · ")));
+                    } else {
+                        if !f.alias_manually_edited && !f.re_pair_mode {
+                            f.alias = derive_default_alias(&v);
+                        }
+                        f.hostname = v;
+                        f.smart_parse_hint = None;
                     }
-                    f.hostname = v;
                     f.error_text = None;
                 }
             }
@@ -769,10 +854,27 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     f.error_text = Some("请输入节点连接别名（如 server-prod）".to_string());
                     return Task::none();
                 }
-                if f.password.is_empty() {
-                    f.error_text = Some("请输入服务器一次性登录密码以自动部署生成的公钥".to_string());
-                    return Task::none();
-                }
+                let auth = match f.auth_tab {
+                    AddAuthTab::Password => {
+                        if f.password.is_empty() {
+                            f.error_text =
+                                Some("请输入服务器一次性登录密码以自动部署生成的公钥".to_string());
+                            return Task::none();
+                        }
+                        ProvisionAuth::Password(f.password.clone())
+                    }
+                    AddAuthTab::PrivateKey => {
+                        if f.pem_key_path.trim().is_empty() {
+                            f.error_text =
+                                Some("请填写已有 .pem / 私钥文件的本机路径".to_string());
+                            return Task::none();
+                        }
+                        ProvisionAuth::PrivateKeyFile {
+                            path: f.pem_key_path.trim().to_string(),
+                            passphrase: f.pem_passphrase.clone(),
+                        }
+                    }
+                };
                 let Some(ref tx) = state.cmd_tx else {
                     f.error_text = Some("后台服务正在初始化，请稍后再试".to_string());
                     return Task::none();
@@ -782,6 +884,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 f.step = 1;
                 f.progress_text = "正在启动自动配对流水线...".to_string();
                 f.error_text = None;
+                f.show_raw_error = false;
 
                 let install_vendor_key = if f.install_vendor_assist {
                     state
@@ -805,31 +908,51 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     } else {
                         f.user.trim().to_string()
                     },
-                    password: f.password.clone(),
+                    auth,
                     comment_note: f.comment_note.trim().to_string(),
                     install_vendor_key,
+                    replace_existing: f.re_pair_mode,
                 };
                 let _ = tx.send(BackendCommand::ProvisionNewServer(req));
             }
             Task::none()
         }
         Message::RequestDeleteServer(alias) => {
+            state.header_more_open = false;
             release_agent_dialog(state, "添加弹窗被关闭，本次未添加");
             let plan = analyze_server_deletion(&alias);
+            let node_is_online = state
+                .nodes
+                .get(&alias)
+                .map(|n| n.connection.is_online())
+                .unwrap_or(false);
+            let has_exclusive_pub = plan
+                .as_ref()
+                .map(|p| {
+                    p.exclusive_keys_to_remove
+                        .iter()
+                        .any(|k| k.to_string_lossy().ends_with(".pub"))
+                })
+                .unwrap_or(false);
             state.overlay = Some(ActiveOverlay::ConfirmDelete {
                 alias,
                 plan,
+                node_is_online,
+                remove_remote_key: node_is_online && has_exclusive_pub,
                 is_deleting: false,
             });
             Task::none()
         }
         Message::ConfirmExecuteDeleteServer(alias) => {
+            let mut remove_remote_key = false;
             if let Some(ActiveOverlay::ConfirmDelete {
                 ref mut is_deleting,
+                remove_remote_key: rrk,
                 ..
             }) = state.overlay
             {
                 *is_deleting = true;
+                remove_remote_key = rrk;
             }
             if state
                 .log_drawer
@@ -843,7 +966,10 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 }
             }
             if let Some(ref tx) = state.cmd_tx {
-                let _ = tx.send(BackendCommand::DeleteServer { alias });
+                let _ = tx.send(BackendCommand::DeleteServer {
+                    alias,
+                    remove_remote_key,
+                });
             }
             Task::none()
         }
@@ -1084,10 +1210,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     let _ = tx.send(BackendCommand::UpdateAlertSettings(new_cfg));
                 }
                 state.overlay = None;
-                state.toast = Some(ToastBanner {
-                    is_error: false,
-                    message: "告警与推送设置已保存并立即生效".to_string(),
-                });
+                state.toast = Some(ToastBanner::info("告警与推送设置已保存并立即生效"));
             }
             Task::none()
         }
@@ -1415,10 +1538,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CopyTextToClipboard(text) => {
-            state.toast = Some(ToastBanner {
-                is_error: false,
-                message: "已复制到剪贴板 ✓".into(),
-            });
+            state.toast = Some(ToastBanner::info("已复制到剪贴板 ✓"));
             iced::clipboard::write(text)
         }
         Message::ToggleRemoteAssist { alias, enable } => {
@@ -1586,6 +1706,94 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
         Message::OpHelpFeishuSecretChanged(v) => {
             if let Some(ActiveOverlay::VendorCenter(ref mut f)) = state.overlay {
                 f.op_help_feishu_secret = v;
+            }
+            Task::none()
+        }
+        Message::ToggleHeaderMoreMenu => {
+            state.header_more_open = !state.header_more_open;
+            Task::none()
+        }
+        Message::ToggleOfflineRawError => {
+            state.offline_show_raw_error = !state.offline_show_raw_error;
+            Task::none()
+        }
+        Message::RePairServer(alias) => {
+            state.header_more_open = false;
+            release_agent_dialog(state, "添加弹窗被重新配对替换");
+            let mut form = AddServerModalState::default();
+            form.re_pair_mode = true;
+            form.alias = alias.clone();
+            form.alias_manually_edited = true;
+            if let Some(node) = state.nodes.get(&alias) {
+                form.hostname = node.config.hostname.clone();
+                form.port = node.config.port.to_string();
+                form.user = node.config.user.clone();
+                form.comment_note = node.config.comment_note.clone().unwrap_or_default();
+            }
+            state.overlay = Some(ActiveOverlay::AddServer(form));
+            Task::none()
+        }
+        Message::AddFormAuthTabChanged(tab) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.auth_tab = tab;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormPemPathChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.pem_key_path = v;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormPemPassphraseChanged(v) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                if !f.is_submitting {
+                    f.pem_passphrase = v;
+                    f.error_text = None;
+                }
+            }
+            Task::none()
+        }
+        Message::AddFormToggleGuide => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                f.show_guide = !f.show_guide;
+            }
+            Task::none()
+        }
+        Message::AddFormGuideTabChanged(tab) => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                f.guide_tab = tab;
+                f.show_guide = true;
+            }
+            Task::none()
+        }
+        Message::AddFormToggleRawError => {
+            if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
+                f.show_raw_error = !f.show_raw_error;
+            }
+            Task::none()
+        }
+        Message::DeleteToggleRemoteKey => {
+            if let Some(ActiveOverlay::ConfirmDelete {
+                ref mut remove_remote_key,
+                is_deleting: false,
+                ..
+            }) = state.overlay
+            {
+                *remove_remote_key = !*remove_remote_key;
+            }
+            Task::none()
+        }
+        Message::UndoDeleteServer(trash_dir) => {
+            state.toast = None;
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::UndoDeleteServer { trash_dir });
             }
             Task::none()
         }
@@ -1804,6 +2012,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 state.toast = Some(ToastBanner {
                     is_error: !ok,
                     message: text,
+                    undo_trash_dir: None,
                 });
             }
             Task::none()
@@ -1851,6 +2060,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             state.toast = Some(ToastBanner {
                 is_error: !ok,
                 message,
+                undo_trash_dir: None,
             });
             Task::none()
         }
@@ -1885,6 +2095,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 state.toast = Some(ToastBanner {
                     is_error: !res.ok,
                     message: res.verified_summary,
+                    undo_trash_dir: None,
                 });
             }
             Task::none()
@@ -1903,10 +2114,7 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 } else {
                     format!("已生成服务器 `{}` 的脱敏求助诊断包", res.alias)
                 };
-                state.toast = Some(ToastBanner {
-                    is_error: false,
-                    message: msg,
-                });
+                state.toast = Some(ToastBanner::info(msg));
             }
             Task::none()
         }
@@ -1963,19 +2171,16 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
                 }
                 state.overlay = None;
                 state.selected_alias = Some(new_alias.clone());
-                state.toast = Some(ToastBanner {
-                    is_error: false,
-                    message: format!(
-                        "配对成功：已自动生成专属 Ed25519 密钥并将 `{}` 接入免密实时监控",
-                        new_alias
-                    ),
-                });
+                state.toast = Some(ToastBanner::info(format!(
+                    "配对成功：已自动生成专属 Ed25519 密钥并将 `{}` 接入免密实时监控",
+                    new_alias
+                )));
                 Task::none()
             }
             Err(err) => {
                 if let Some(ActiveOverlay::AddServer(ref mut f)) = state.overlay {
                     f.is_submitting = false;
-                    f.password.clear();
+                    // Preserve password & .pem inputs on failure so users can fix one field and retry.
                     f.last_error = Some(err.clone());
                     f.error_text = Some(err);
                 }
@@ -1988,20 +2193,36 @@ fn handle_backend_event(state: &mut MonitorApp, ev: BackendEvent) -> Task<Messag
             }
             state.overlay = None;
             match result {
-                Ok(msg) => {
+                Ok(outcome) => {
                     if state.selected_alias.as_deref() == Some(alias.as_str()) {
                         state.selected_alias = None;
                     }
                     state.toast = Some(ToastBanner {
                         is_error: false,
-                        message: msg,
+                        message: outcome.message,
+                        undo_trash_dir: Some(outcome.trash_dir),
                     });
                 }
                 Err(err) => {
-                    state.toast = Some(ToastBanner {
-                        is_error: true,
-                        message: format!("删除节点 `{}` 失败: {}", alias, err),
-                    });
+                    state.toast = Some(ToastBanner::error(format!(
+                        "删除节点 `{}` 失败: {}",
+                        alias, err
+                    )));
+                }
+            }
+            Task::none()
+        }
+        BackendEvent::ServerRestored { result } => {
+            match result {
+                Ok(restored_alias) => {
+                    state.selected_alias = Some(restored_alias.clone());
+                    state.toast = Some(ToastBanner::info(format!(
+                        "已撤销移除并恢复服务器 `{}`（正在重新连接）",
+                        restored_alias
+                    )));
+                }
+                Err(err) => {
+                    state.toast = Some(ToastBanner::error(format!("撤销恢复失败: {}", err)));
                 }
             }
             Task::none()
@@ -2686,31 +2907,46 @@ fn view_main_workspace(
         } else {
             pal.success
         };
+        let mut toast_row = row![
+            text(if toast.is_error { "⚠" } else { "✓" })
+                .size(13)
+                .color(accent),
+            text(&toast.message)
+                .size(12.5)
+                .color(pal.fg)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(ref trash_dir) = toast.undo_trash_dir {
+            toast_row = toast_row.push(primary_filled_button(
+                "撤销移除",
+                Message::UndoDeleteServer(trash_dir.clone()),
+                pal,
+                false,
+            ));
+        }
+        toast_row = toast_row.push(ghost_border_button(
+            "关闭",
+            Message::DismissToast,
+            pal.fg_secondary,
+            pal,
+        ));
         col = col.push(
-            container(
-                row![
-                    text(if toast.is_error { "⚠" } else { "✓" })
-                        .size(13)
-                        .color(accent),
-                    text(&toast.message).size(12.5).color(pal.fg),
-                    space::horizontal(),
-                    ghost_border_button("关闭", Message::DismissToast, pal.fg_secondary, pal),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 14])
-            .width(Length::Fill)
-            .style(move |_t| container::Style {
-                background: Some(Background::Color(pal.popover_bg)),
-                border: Border {
-                    color: with_alpha(accent, 0.55),
-                    width: 1.0,
-                    radius: 11.0.into(),
-                },
-                shadow: pal.card_shadow(),
-                ..Default::default()
-            }),
+            container(toast_row)
+                .padding([8, 14])
+                .width(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(pal.popover_bg)),
+                    border: Border {
+                        color: with_alpha(accent, 0.55),
+                        width: 1.0,
+                        radius: 11.0.into(),
+                    },
+                    shadow: pal.card_shadow(),
+                    ..Default::default()
+                }),
         );
     }
 
@@ -2754,7 +2990,7 @@ fn view_main_workspace(
     {
         view_connecting_card(node, pal)
     } else if !node.connection.is_online() {
-        view_offline_diagnostic(node, pal)
+        view_offline_diagnostic(node, state.offline_show_raw_error, pal)
     } else if state.view_mode == ViewMode::Simple {
         view_simple_workspace(
             node,
@@ -2920,14 +3156,20 @@ fn view_floating_header_bar(
             pal.fg_secondary,
             pal,
         ));
-        if state.view_mode == ViewMode::Pro || !node.connection.is_online() {
-            right_controls = right_controls.push(ghost_border_button(
-                if layout.compact_header { "删除" } else { "删除节点" },
-                Message::RequestDeleteServer(node.config.alias.clone()),
-                pal.destructive,
-                pal,
-            ));
-        }
+        right_controls = right_controls.push(ghost_border_button(
+            if state.header_more_open {
+                "更多 ▲"
+            } else {
+                "更多 ▾"
+            },
+            Message::ToggleHeaderMoreMenu,
+            if state.header_more_open {
+                pal.primary
+            } else {
+                pal.fg_secondary
+            },
+            pal,
+        ));
     }
 
     let header_inner: Element<'_, Message> = if let Some(node) = selected_node {
@@ -3040,7 +3282,48 @@ fn view_floating_header_bar(
         }
     };
 
-    let header_card = container(header_inner)
+    let mut header_body = Column::new().spacing(8).width(Length::Fill).push(header_inner);
+    if state.header_more_open {
+        if let Some(node) = selected_node {
+            header_body = header_body.push(
+                container(
+                    row![
+                        text(format!("节点 `{}` 管理操作：", node.config.alias))
+                            .size(11.5)
+                            .color(pal.fg_secondary),
+                        space::horizontal(),
+                        ghost_border_button(
+                            "重新配对密钥",
+                            Message::RePairServer(node.config.alias.clone()),
+                            pal.primary,
+                            pal,
+                        ),
+                        ghost_border_button(
+                            "移除此服务器",
+                            Message::RequestDeleteServer(node.config.alias.clone()),
+                            pal.destructive,
+                            pal,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(pal.subtle_row_bg)),
+                    border: Border {
+                        color: pal.border,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    let header_card = container(header_body)
         .padding(Padding::from([10, 14]))
         .width(Length::Fill)
         .clip(true)
@@ -3192,126 +3475,188 @@ fn view_connecting_card(node: &NodeViewState, pal: GlassPalette) -> Element<'_, 
         .into()
 }
 
-fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+fn view_offline_diagnostic(
+    node: &NodeViewState,
+    show_raw: bool,
+    pal: GlassPalette,
+) -> Element<'_, Message> {
     let accent = pal.destructive;
-
-    let key_summary = if node.config.identity_files.is_empty() {
-        "默认 (~/.ssh/id_ed25519 或 ssh-agent)".to_string()
-    } else {
-        node.config
-            .identity_files
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let detail = node
-        .connection
-        .detail_message()
-        .unwrap_or("连接已中断，请点击重试或检查服务器网络状态。");
+    let friendly = translate_connection_error(&node.connection);
 
     let route_suffix = if node.config.shows_route() {
-        format!(
-            "\n连接线路 (按优先级): {}",
-            node.config.routes_summary()
-        )
+        format!(" · 线路: {}", node.config.routes_summary())
     } else {
         String::new()
     };
 
-    let title_text = if matches!(node.connection, ConnectionState::HostKeyChanged { .. }) {
-        format!("安全警告：节点 `{}` 身份指纹已变化", node.config.alias)
-    } else {
-        format!(
-            "节点 `{}` 当前无法连接 — {}",
-            node.config.alias,
-            node.connection.short_label()
-        )
-    };
+    let mut steps_col = Column::new().spacing(4);
+    for (idx, step) in friendly.next_steps.iter().enumerate() {
+        steps_col = steps_col.push(
+            text(format!("{}. {}", idx + 1, step))
+                .size(12.5)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
 
     let mut actions = Row::new()
-        .spacing(10)
-        .align_y(Alignment::Center)
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    match friendly.action {
+        FriendlyErrorAction::RePairServer => {
+            actions = actions.push(primary_filled_button(
+                "一键重新配对",
+                Message::RePairServer(node.config.alias.clone()),
+                pal,
+                false,
+            ));
+            actions = actions.push(ghost_border_button(
+                "重试连接",
+                Message::ReconnectClicked(node.config.alias.clone()),
+                pal.fg_secondary,
+                pal,
+            ));
+        }
+        FriendlyErrorAction::TrustNewHostKey => {
+            if let ConnectionState::HostKeyChanged { host, port, .. } = &node.connection {
+                actions = actions.push(primary_filled_button(
+                    "确认已重装，信任新指纹并重连",
+                    Message::TrustNewHostKey {
+                        alias: node.config.alias.clone(),
+                        host: host.clone(),
+                        port: *port,
+                    },
+                    pal,
+                    false,
+                ));
+            }
+            actions = actions.push(ghost_border_button(
+                "重新配对",
+                Message::RePairServer(node.config.alias.clone()),
+                pal.fg_secondary,
+                pal,
+            ));
+        }
+        _ => {
+            actions = actions.push(primary_filled_button(
+                "立即重试连接",
+                Message::ReconnectClicked(node.config.alias.clone()),
+                pal,
+                false,
+            ));
+            actions = actions.push(ghost_border_button(
+                "重新配对密钥",
+                Message::RePairServer(node.config.alias.clone()),
+                pal.fg_secondary,
+                pal,
+            ));
+        }
+    }
+
+    actions = actions
         .push(ghost_border_button(
-            "立即重试连接",
-            Message::ReconnectClicked(node.config.alias.clone()),
-            pal.primary,
-            pal,
-        ))
-        .push(primary_filled_button(
             "向服务商一键求助",
             Message::OpenHelpModal {
                 alias: node.config.alias.clone(),
                 focus_container: None,
-                extra_log: None,
+                extra_log: Some(friendly.raw_detail.clone()),
             },
+            pal.primary,
             pal,
-            false,
+        ))
+        .push(ghost_border_button(
+            "移除此服务器",
+            Message::RequestDeleteServer(node.config.alias.clone()),
+            pal.destructive,
+            pal,
         ));
 
-    if let ConnectionState::HostKeyChanged { host, port, .. } = &node.connection {
-        actions = actions.push(ghost_border_button(
-            "确认已重装，信任新指纹并重连",
-            Message::TrustNewHostKey {
-                alias: node.config.alias.clone(),
-                host: host.clone(),
-                port: *port,
+    let mut card_col = column![
+        row![
+            text("●").size(16).color(accent),
+            text(format!("{} — {}", node.config.alias, friendly.title))
+                .size(16)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(format!(
+            "连接目标: {}@{}:{}{}",
+            node.config.user, node.config.hostname, node.config.port, route_suffix
+        ))
+        .size(12)
+        .color(pal.fg_secondary)
+        .font(MONO_FONT),
+        container(
+            column![
+                text("可能原因").size(12).color(accent),
+                text(friendly.cause)
+                    .size(12.5)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                glass_divider(pal),
+                text("建议排查步骤").size(12).color(pal.primary),
+                steps_col,
+            ]
+            .spacing(6),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(pal.subtle_row_bg)),
+            border: Border {
+                color: pal.border,
+                width: 1.0,
+                radius: 10.0.into(),
             },
-            pal.warning,
-            pal,
-        ));
+            ..Default::default()
+        }),
+        actions.wrap().vertical_spacing(6),
+        row![
+            ghost_border_button(
+                if show_raw {
+                    "收起原始技术报错 ▲"
+                } else {
+                    "查看原始技术报错（供运维排查）▼"
+                },
+                Message::ToggleOfflineRawError,
+                pal.fg_muted,
+                pal,
+            ),
+            space::horizontal(),
+        ],
+    ]
+    .spacing(12)
+    .max_width(680.0);
+
+    if show_raw {
+        card_col = card_col.push(
+            container(
+                text(friendly.raw_detail)
+                    .size(11.5)
+                    .color(pal.fg_secondary)
+                    .font(MONO_FONT)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(pal.code_bg)),
+                border: Border {
+                    color: pal.border,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }),
+        );
     }
 
-    actions = actions
-        .push(space::horizontal())
-        .push(destructive_filled_button(
-            "一键删除本机私钥与连接配置",
-            Message::RequestDeleteServer(node.config.alias.clone()),
-            pal,
-        ));
-
-    let card = container(
-        column![
-            row![
-                text("●").size(16).color(accent),
-                text(title_text).size(16.5).color(pal.fg),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text(format!(
-                "连接地址: {}@{}:{}{}",
-                node.config.user, node.config.hostname, node.config.port, route_suffix
-            ))
-            .size(12.5)
-            .color(pal.fg_secondary)
-            .font(MONO_FONT),
-            text(format!("本机私钥: {}", key_summary))
-                .size(12)
-                .color(pal.fg_secondary)
-                .font(MONO_FONT),
-            container(text(detail).size(12.5).color(pal.fg).font(MONO_FONT))
-                .padding(12)
-                .width(Length::Fill)
-                .style(move |_t| container::Style {
-                    background: Some(Background::Color(pal.input_bg)),
-                    border: Border {
-                        color: pal.border,
-                        width: 1.0,
-                        radius: 9.0.into(),
-                    },
-                    ..Default::default()
-                }),
-            text("异常节点已在独立异步协程中隔离，不影响其他在线服务器的实时曲线采集。若该服务器已废弃，可一键清理其本机私钥与 ~/.ssh/config 连接。")
-                .size(11.5)
-                .color(pal.fg_muted),
-            actions,
-        ]
-        .spacing(12)
-        .max_width(660.0),
-    )
-    .padding(24)
-    .style(move |_t| glass_card_style(pal));
+    let card = container(card_col)
+        .padding(24)
+        .style(move |_t| glass_card_style(pal));
 
     container(card)
         .padding(28)
@@ -4599,8 +4944,17 @@ fn view_overlay_layer<'a>(
         ActiveOverlay::ConfirmDelete {
             alias,
             plan,
+            node_is_online,
+            remove_remote_key,
             is_deleting,
-        } => view_delete_confirm_dialog(alias, plan, *is_deleting, pal),
+        } => view_delete_confirm_dialog(
+            alias,
+            plan,
+            *node_is_online,
+            *remove_remote_key,
+            *is_deleting,
+            pal,
+        ),
         ActiveOverlay::AlertSettings(form) => view_alert_settings_dialog(form, pal),
         ActiveOverlay::VendorCenter(form) => view_vendor_center_dialog(
             form,
@@ -4639,72 +4993,212 @@ fn view_add_server_dialog<'a>(
     pal: GlassPalette,
 ) -> Element<'a, Message> {
     let key_preview = preview_generated_key_path(&form.alias);
+    let modal_title = if form.re_pair_mode {
+        format!("重新配对服务器 `{}` · 更新免密密钥", form.alias)
+    } else {
+        "添加服务器 · 自动生成免密密钥并接入监控".to_string()
+    };
 
-    let mut col = column![
+    let mut form_col = Column::new().spacing(10).width(Length::Fill);
+
+    form_col = form_col.push(
         row![
-            text("新建配对服务器 · 一键生成密钥并免密直连")
-                .size(16.5)
-                .color(pal.fg),
+            ghost_border_button(
+                if form.show_guide {
+                    "收起新手准备清单与云厂商指引 ▲"
+                } else {
+                    "📖 首次连接？查看准备清单与阿里云/腾讯云/AWS 安全组指引 ▼"
+                },
+                Message::AddFormToggleGuide,
+                pal.primary,
+                pal,
+            ),
             space::horizontal(),
-            if !form.is_submitting {
-                ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal)
-            } else {
-                space::horizontal().width(1).into()
-            },
         ]
         .align_y(Alignment::Center),
-        text("自动在本机生成专属 Ed25519 公私钥对 (0600)，使用一次性密码部署远端 authorized_keys 并写入 ~/.ssh/config。")
-            .size(11.5)
-            .color(pal.fg_muted),
-        glass_divider(pal),
-        labeled_field(
-            "服务器 IP 或域名 *",
-            styled_text_input(
-                "例如 203.0.113.88 或 prod.example.com",
-                &form.hostname,
-                Message::AddFormHostnameChanged,
-                false,
-                pal
+    );
+
+    if form.show_guide {
+        let guide_tabs = row![
+            segmented_pill_item(
+                CloudGuideTab::Checklist.label(),
+                form.guide_tab == CloudGuideTab::Checklist,
+                Message::AddFormGuideTabChanged(CloudGuideTab::Checklist),
+                pal,
             ),
-            pal
+            segmented_pill_item(
+                CloudGuideTab::Aliyun.label(),
+                form.guide_tab == CloudGuideTab::Aliyun,
+                Message::AddFormGuideTabChanged(CloudGuideTab::Aliyun),
+                pal,
+            ),
+            segmented_pill_item(
+                CloudGuideTab::Tencent.label(),
+                form.guide_tab == CloudGuideTab::Tencent,
+                Message::AddFormGuideTabChanged(CloudGuideTab::Tencent),
+                pal,
+            ),
+            segmented_pill_item(
+                CloudGuideTab::Huawei.label(),
+                form.guide_tab == CloudGuideTab::Huawei,
+                Message::AddFormGuideTabChanged(CloudGuideTab::Huawei),
+                pal,
+            ),
+            segmented_pill_item(
+                CloudGuideTab::Aws.label(),
+                form.guide_tab == CloudGuideTab::Aws,
+                Message::AddFormGuideTabChanged(CloudGuideTab::Aws),
+                pal,
+            ),
+        ]
+        .spacing(4)
+        .wrap()
+        .vertical_spacing(4);
+
+        let mut lines_col = Column::new().spacing(4);
+        for line in form.guide_tab.lines() {
+            lines_col = lines_col.push(
+                text(*line)
+                    .size(11.5)
+                    .color(pal.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+        form_col = form_col.push(
+            container(column![guide_tabs, glass_divider(pal), lines_col].spacing(8))
+                .padding(11)
+                .width(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(pal.subtle_row_bg)),
+                    border: Border {
+                        color: with_alpha(pal.primary, 0.35),
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    form_col = form_col.push(labeled_field(
+        "服务器 IP 或域名 *（可直接粘贴 root@IP:端口 或 ssh 命令，自动拆分）",
+        styled_text_input(
+            "例如 47.122.105.145 或 root@203.0.113.88:2222",
+            &form.hostname,
+            Message::AddFormHostnameChanged,
+            false,
+            pal,
         ),
+        pal,
+    ));
+
+    if let Some(ref hint) = form.smart_parse_hint {
+        form_col = form_col.push(text(hint).size(11).color(pal.success));
+    }
+
+    form_col = form_col.push(
         row![
             labeled_field(
                 "SSH 端口",
                 styled_text_input("22", &form.port, Message::AddFormPortChanged, false, pal),
-                pal
+                pal,
             )
             .width(Length::FillPortion(1)),
             labeled_field(
-                "登录用户名",
+                "登录用户名（常见 root / ubuntu / ec2-user）",
                 styled_text_input("root", &form.user, Message::AddFormUserChanged, false, pal),
-                pal
+                pal,
             )
             .width(Length::FillPortion(2)),
         ]
         .spacing(12),
-        labeled_field(
-            "服务器一次性登录密码 * (仅驻留内存用于首次推送公钥，用完即焚不落盘)",
-            styled_text_input(
-                "输入 SSH 登录密码...",
-                &form.password,
-                Message::AddFormPasswordChanged,
-                true,
-                pal
+    );
+
+    let auth_switch = container(
+        row![
+            segmented_pill_item(
+                "方式一：账号密码配对（推荐）",
+                form.auth_tab == AddAuthTab::Password,
+                Message::AddFormAuthTabChanged(AddAuthTab::Password),
+                pal,
             ),
-            pal
-        ),
+            segmented_pill_item(
+                "方式二：已有密钥文件 (.pem / 私钥)",
+                form.auth_tab == AddAuthTab::PrivateKey,
+                Message::AddFormAuthTabChanged(AddAuthTab::PrivateKey),
+                pal,
+            ),
+        ]
+        .spacing(4),
+    )
+    .padding(3)
+    .style(move |_t| container::Style {
+        background: Some(Background::Color(pal.subtle_row_bg)),
+        border: Border {
+            color: pal.border,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        ..Default::default()
+    });
+    form_col = form_col.push(auth_switch);
+
+    match form.auth_tab {
+        AddAuthTab::Password => {
+            form_col = form_col.push(labeled_field(
+                "一次性登录密码 *（支持密码与 keyboard-interactive，仅驻留内存用完即焚）",
+                styled_text_input(
+                    "输入服务器 SSH 登录密码...",
+                    &form.password,
+                    Message::AddFormPasswordChanged,
+                    true,
+                    pal,
+                ),
+                pal,
+            ));
+        }
+        AddAuthTab::PrivateKey => {
+            form_col = form_col.push(labeled_field(
+                "已有 .pem / OpenSSH 私钥文件路径 *（原文件不会被改动，配对后会生成独立免密密钥）",
+                styled_text_input(
+                    "例如 ~/Downloads/my-server.pem 或 C:\\Users\\...\\key.pem",
+                    &form.pem_key_path,
+                    Message::AddFormPemPathChanged,
+                    false,
+                    pal,
+                ),
+                pal,
+            ));
+            form_col = form_col.push(labeled_field(
+                "私钥保护口令（如果 .pem 未设置口令，留空即可）",
+                styled_text_input(
+                    "选填：私钥加密口令...",
+                    &form.pem_passphrase,
+                    Message::AddFormPemPassphraseChanged,
+                    true,
+                    pal,
+                ),
+                pal,
+            ));
+        }
+    }
+
+    form_col = form_col.push(
         row![
             labeled_field(
-                "节点别名 (Host Alias) *",
+                if form.re_pair_mode {
+                    "节点别名（重新配对原节点）"
+                } else {
+                    "节点别名 (Host Alias) *"
+                },
                 styled_text_input(
                     "例如 server-200",
                     &form.alias,
                     Message::AddFormAliasChanged,
                     false,
-                    pal
+                    pal,
                 ),
-                pal
+                pal,
             )
             .width(Length::FillPortion(1)),
             labeled_field(
@@ -4714,16 +5208,19 @@ fn view_add_server_dialog<'a>(
                     &form.comment_note,
                     Message::AddFormNoteChanged,
                     false,
-                    pal
+                    pal,
                 ),
-                pal
+                pal,
             )
             .width(Length::FillPortion(1)),
         ]
         .spacing(12),
+    );
+
+    form_col = form_col.push(
         container(
             row![
-                text("将自动生成专属密钥:").size(11.5).color(pal.fg_muted),
+                text("将自动生成专属免密密钥:").size(11.5).color(pal.fg_muted),
                 text(key_preview)
                     .size(11.5)
                     .color(pal.primary)
@@ -4732,7 +5229,7 @@ fn view_add_server_dialog<'a>(
                 tinted_pill("Ed25519 · 0600", pal.success, pal),
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center),
         )
         .padding([8, 12])
         .width(Length::Fill)
@@ -4745,17 +5242,18 @@ fn view_add_server_dialog<'a>(
             },
             ..Default::default()
         }),
-    ]
-    .spacing(11)
-    .width(Length::Fixed(560.0));
+    );
 
     if let Some(vp) = vendor_profile {
-        col = col.push(
+        form_col = form_col.push(
             container(
                 row![
                     ghost_border_button(
                         if form.install_vendor_assist {
-                            format!("✓ 允许服务商「{}」远程协助（可随时一键关闭）", vp.vendor_name)
+                            format!(
+                                "✓ 允许服务商「{}」远程协助（可随时一键关闭）",
+                                vp.vendor_name
+                            )
                         } else {
                             format!("○ 允许服务商「{}」远程协助（本次不授权）", vp.vendor_name)
                         },
@@ -4775,12 +5273,76 @@ fn view_add_server_dialog<'a>(
     }
 
     if let Some(ref err) = form.error_text {
-        col = col.push(
-            container(text(err).size(12).color(pal.destructive))
-                .padding([8, 12])
+        let friendly = translate_provision_error(err);
+        let mut err_col = column![
+            text(format!("⚠ {}", friendly.title))
+                .size(13)
+                .color(pal.destructive)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(friendly.cause)
+                .size(11.5)
+                .color(pal.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4);
+
+        for (i, step) in friendly.next_steps.iter().enumerate() {
+            err_col = err_col.push(
+                text(format!("{}. {}", i + 1, step))
+                    .size(11.5)
+                    .color(pal.fg_secondary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+
+        let mut err_actions = Row::new().spacing(8).align_y(Alignment::Center);
+        match friendly.action {
+            FriendlyErrorAction::SwitchToPemKey => {
+                err_actions = err_actions.push(ghost_border_button(
+                    "改用 .pem 密钥文件登录",
+                    Message::AddFormAuthTabChanged(AddAuthTab::PrivateKey),
+                    pal.primary,
+                    pal,
+                ));
+            }
+            FriendlyErrorAction::OpenCloudGuide => {
+                err_actions = err_actions.push(ghost_border_button(
+                    "查看云厂商安全组设置指引",
+                    Message::AddFormGuideTabChanged(CloudGuideTab::Aliyun),
+                    pal.primary,
+                    pal,
+                ));
+            }
+            _ => {}
+        }
+        err_actions = err_actions.push(ghost_border_button(
+            if form.show_raw_error {
+                "收起技术详情 ▲"
+            } else {
+                "查看原始报错 ▼"
+            },
+            Message::AddFormToggleRawError,
+            pal.fg_muted,
+            pal,
+        ));
+        err_col = err_col.push(err_actions);
+
+        if form.show_raw_error {
+            err_col = err_col.push(
+                text(friendly.raw_detail)
+                    .size(11)
+                    .color(pal.fg_muted)
+                    .font(MONO_FONT)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+
+        form_col = form_col.push(
+            container(err_col)
+                .padding([10, 12])
                 .width(Length::Fill)
                 .style(move |_t| container::Style {
-                    background: Some(Background::Color(with_alpha(pal.destructive, 0.12))),
+                    background: Some(Background::Color(with_alpha(pal.destructive, 0.10))),
                     border: Border {
                         color: with_alpha(pal.destructive, 0.45),
                         width: 1.0,
@@ -4791,9 +5353,35 @@ fn view_add_server_dialog<'a>(
         );
     }
 
+    let mut outer = column![
+        row![
+            text(modal_title).size(16).color(pal.fg),
+            space::horizontal(),
+            if !form.is_submitting {
+                ghost_border_button("关闭", Message::CloseOverlay, pal.fg_secondary, pal)
+            } else {
+                space::horizontal().width(1).into()
+            },
+        ]
+        .align_y(Alignment::Center),
+        glass_divider(pal),
+        scrollable(
+            container(form_col).padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+        )
+        .height(Length::Shrink)
+        .width(Length::Fill),
+    ]
+    .spacing(10)
+    .width(Length::Fixed(610.0));
+
     if form.is_submitting {
         let pct = (form.step as f32 / 4.0 * 100.0).clamp(15.0, 100.0);
-        col = col.push(
+        outer = outer.push(
             column![
                 text(&form.progress_text).size(12).color(pal.primary),
                 mini_bar(pct, pal.primary, pal),
@@ -4801,15 +5389,19 @@ fn view_add_server_dialog<'a>(
             .spacing(5),
         );
     } else {
-        col = col.push(
+        outer = outer.push(
             row![
                 space::horizontal(),
                 ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal),
                 primary_filled_button(
-                    "一键生成密钥并配对连接",
+                    if form.re_pair_mode {
+                        "重新生成密钥并修复连接"
+                    } else {
+                        "一键生成密钥并配对连接"
+                    },
                     Message::SubmitProvisionNewServer,
                     pal,
-                    false
+                    false,
                 ),
             ]
             .spacing(10)
@@ -4817,8 +5409,9 @@ fn view_add_server_dialog<'a>(
         );
     }
 
-    container(col)
+    container(outer)
         .padding(22)
+        .max_height(700.0)
         .style(move |_t| modal_dialog_style(pal))
         .into()
 }
@@ -4826,6 +5419,8 @@ fn view_add_server_dialog<'a>(
 fn view_delete_confirm_dialog<'a>(
     alias: &'a str,
     plan_res: &'a Result<DeletionPlan, String>,
+    node_is_online: bool,
+    remove_remote_key: bool,
     is_deleting: bool,
     pal: GlassPalette,
 ) -> Element<'a, Message> {
@@ -4840,7 +5435,7 @@ fn view_delete_confirm_dialog<'a>(
         glass_divider(pal),
     ]
     .spacing(11)
-    .width(Length::Fixed(550.0));
+    .width(Length::Fixed(560.0));
 
     match plan_res {
         Ok(plan) => {
@@ -4854,9 +5449,14 @@ fn view_delete_confirm_dialog<'a>(
             ]
             .spacing(6);
 
+            let has_exclusive_pub = plan
+                .exclusive_keys_to_remove
+                .iter()
+                .any(|k| k.to_string_lossy().ends_with(".pub"));
+
             if !plan.exclusive_keys_to_remove.is_empty() {
                 details = details.push(
-                    text("• 将一并清理本机为此节点独占的密钥文件:")
+                    text("• 将一并移入回收站的本机专属密钥文件:")
                         .size(12)
                         .color(pal.destructive),
                 );
@@ -4912,9 +5512,28 @@ fn view_delete_confirm_dialog<'a>(
                     }),
             );
 
+            if node_is_online && has_exclusive_pub {
+                col = col.push(
+                    ghost_border_button(
+                        if remove_remote_key {
+                            "✓ 同时从远端服务器 authorized_keys 撤销本机专属公钥"
+                        } else {
+                            "○ 仅从本机移除（保留远端服务器上的公钥）"
+                        },
+                        Message::DeleteToggleRemoteKey,
+                        if remove_remote_key {
+                            pal.primary
+                        } else {
+                            pal.fg_secondary
+                        },
+                        pal,
+                    ),
+                );
+            }
+
             col = col.push(
-                text("防误删保障：被移除的配置与专属密钥会自动移入 ~/.ssh/.rs-monitor-trash/ 时间戳备份目录。")
-                    .size(11)
+                text("防误删保障：移除后配置与本机专属密钥会暂存回收站，移除后可在顶部提示条一键「撤销移除」立即恢复。")
+                    .size(11.5)
                     .color(pal.fg_muted),
             );
         }
@@ -4931,9 +5550,9 @@ fn view_delete_confirm_dialog<'a>(
                 space::horizontal(),
                 ghost_border_button("取消", Message::CloseOverlay, pal.fg_secondary, pal),
                 destructive_filled_button(
-                    "确认删除私钥与连接",
+                    "确认移除服务器",
                     Message::ConfirmExecuteDeleteServer(alias.to_string()),
-                    pal
+                    pal,
                 ),
             ]
             .spacing(10)
