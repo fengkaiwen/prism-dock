@@ -9,34 +9,24 @@ use crate::model::{
     BackendCommand, BackendEvent, ConnectionState, DockerSnapshot, ServerConfig, SshHop, SshRoute,
 };
 use crate::ssh_config::{discover_servers_from_default, user_home_dir};
+pub(crate) use crate::ssh_host_key::SshClientHandler;
+use crate::ssh_host_key::{
+    known_hosts_path, lookup_target_for_hop, prefer_known_host_key_algorithms,
+    remove_known_hosts_entries,
+};
 use crate::ssh_manage::{execute_server_deletion, provision_new_server_pipeline};
 use crate::tray::{PlatformTrayHandle, TrayNodeSummary};
 use bollard::Docker;
 use chrono::Local;
 use futures::channel::mpsc as futures_mpsc;
 use futures::{SinkExt, Stream};
-use russh::keys::{
-    key::PrivateKeyWithHashAlg, load_public_key, load_secret_key, PublicKeyOrCertificate,
-};
+use russh::keys::{key::PrivateKeyWithHashAlg, load_public_key, load_secret_key};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
-
-pub(crate) struct SshClientHandler;
-
-impl russh::client::Handler for SshClientHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
-    }
-}
 
 type SharedDockerClients = Arc<RwLock<HashMap<String, Docker>>>;
 type SharedTrayStats = Arc<RwLock<HashMap<String, TrayNodeSummary>>>;
@@ -203,6 +193,23 @@ pub fn start_backend_stream() -> impl Stream<Item = BackendEvent> {
                     .await;
                 }
                 BackendCommand::ReconnectNode { alias } => {
+                    if let Some(task) = node_tasks.get(&alias) {
+                        let next = *task.wake.borrow() + 1;
+                        let _ = task.wake.send(next);
+                    }
+                }
+                BackendCommand::TrustNewHostKey { alias, host, port } => {
+                    let kh_path = known_hosts_path();
+                    if let Err(e) = remove_known_hosts_entries(&host, port, &kh_path).await {
+                        tracing::warn!("清除旧主机密钥 ({}:{}) 失败: {}", host, port, e);
+                    } else {
+                        tracing::info!(
+                            "用户确认信任节点 `{}` 的新主机指纹，已移除旧记录 ({}:{}) 并重连",
+                            alias,
+                            host,
+                            port
+                        );
+                    }
                     if let Some(task) = node_tasks.get(&alias) {
                         let next = *task.wake.borrow() + 1;
                         let _ = task.wake.send(next);
@@ -561,8 +568,11 @@ async fn run_node_supervisor(
                     }
                 }
             }
-            Err(conn_state @ ConnectionState::MissingKey { .. }) => {
-                // Retrying cannot help until the user fixes the key (or clicks reconnect).
+            Err(
+                conn_state @ (ConnectionState::MissingKey { .. }
+                | ConnectionState::HostKeyChanged { .. }),
+            ) => {
+                // Retrying cannot help until the user fixes the key / confirms the new fingerprint.
                 update_node_status(&cfg.alias, conn_state, &mut event_tx, &tray_stats).await;
                 if wake_rx.changed().await.is_err() {
                     return;
@@ -613,12 +623,13 @@ async fn update_node_status(
         .await;
 }
 
-fn ssh_client_config() -> Arc<russh::client::Config> {
+fn ssh_client_config(kh_host: &str, kh_port: u16) -> Arc<russh::client::Config> {
     let mut ssh_cfg = russh::client::Config::default();
     ssh_cfg.nodelay = true;
     ssh_cfg.inactivity_timeout = Some(Duration::from_secs(50));
     ssh_cfg.keepalive_interval = Some(Duration::from_secs(10));
     ssh_cfg.keepalive_max = 4;
+    prefer_known_host_key_algorithms(&mut ssh_cfg, kh_host, kh_port);
     Arc::new(ssh_cfg)
 }
 
@@ -693,8 +704,15 @@ async fn connect_routes(
     let all_missing_key = failures
         .iter()
         .all(|(_, s)| matches!(s, ConnectionState::MissingKey { .. }));
+    let host_key_changed = failures
+        .iter()
+        .rev()
+        .find(|(_, s)| matches!(s, ConnectionState::HostKeyChanged { .. }))
+        .map(|(_, s)| s.clone());
     let last = failures.pop().map(|(_, s)| s).expect("non-empty");
-    Err(if all_missing_key {
+    Err(if let Some(hkc) = host_key_changed {
+        replace_detail(hkc, combined)
+    } else if all_missing_key {
         ConnectionState::MissingKey {
             missing_path: combined,
         }
@@ -707,6 +725,17 @@ fn replace_detail(state: ConnectionState, detail: String) -> ConnectionState {
     match state {
         ConnectionState::MissingKey { .. } => ConnectionState::MissingKey {
             missing_path: detail,
+        },
+        ConnectionState::HostKeyChanged {
+            host,
+            port,
+            fingerprint,
+            ..
+        } => ConnectionState::HostKeyChanged {
+            detail,
+            host,
+            port,
+            fingerprint,
         },
         ConnectionState::AuthFailed { .. } => ConnectionState::AuthFailed { detail },
         ConnectionState::Timeout { .. } => ConnectionState::Timeout { detail },
@@ -801,16 +830,25 @@ async fn open_tcp_session(
     hop: &SshHop,
     timeout: Duration,
 ) -> Result<russh::client::Handle<SshClientHandler>, ConnectionState> {
-    let connect_fut = russh::client::connect(
-        ssh_client_config(),
-        (hop.hostname.as_str(), hop.port),
-        SshClientHandler,
-    );
+    let (kh_host, kh_port) = lookup_target_for_hop(hop);
+    let ssh_cfg = ssh_client_config(&kh_host, kh_port);
+    let (handler, mismatch_slot) = SshClientHandler::new(kh_host, kh_port, true);
+    let connect_fut = russh::client::connect(ssh_cfg, (hop.hostname.as_str(), hop.port), handler);
     match tokio::time::timeout(timeout, connect_fut).await {
         Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(ConnectionState::Offline {
-            detail: format!("连接被拒绝或网络不可达: {}", e),
-        }),
+        Ok(Err(e)) => {
+            if let Some(m) = mismatch_slot.lock().ok().and_then(|mut g| g.take()) {
+                return Err(ConnectionState::HostKeyChanged {
+                    detail: m.detail_message(),
+                    host: m.host,
+                    port: m.port,
+                    fingerprint: m.presented_fingerprint,
+                });
+            }
+            Err(ConnectionState::Offline {
+                detail: format!("连接被拒绝或网络不可达: {}", e),
+            })
+        }
         Err(_) => Err(ConnectionState::Timeout {
             detail: format!(
                 "连接 {}:{} 超时 ({}s TCP/SSH Banner 握手未完成)",
@@ -827,6 +865,9 @@ async fn open_tunneled_session(
     via: &russh::client::Handle<SshClientHandler>,
     hop: &SshHop,
 ) -> Result<russh::client::Handle<SshClientHandler>, ConnectionState> {
+    let (kh_host, kh_port) = lookup_target_for_hop(hop);
+    let ssh_cfg = ssh_client_config(&kh_host, kh_port);
+    let (handler, mismatch_slot) = SshClientHandler::new(kh_host, kh_port, true);
     let fut = async {
         let channel = via
             .channel_open_direct_tcpip(hop.hostname.clone(), u32::from(hop.port), "127.0.0.1", 0)
@@ -834,10 +875,20 @@ async fn open_tunneled_session(
             .map_err(|e| ConnectionState::Offline {
                 detail: format!("跳板无法转发到 {}:{}: {}", hop.hostname, hop.port, e),
             })?;
-        russh::client::connect_stream(ssh_client_config(), channel.into_stream(), SshClientHandler)
+        russh::client::connect_stream(ssh_cfg, channel.into_stream(), handler)
             .await
-            .map_err(|e| ConnectionState::Offline {
-                detail: format!("经跳板与 {}:{} 握手失败: {}", hop.hostname, hop.port, e),
+            .map_err(|e| {
+                if let Some(m) = mismatch_slot.lock().ok().and_then(|mut g| g.take()) {
+                    return ConnectionState::HostKeyChanged {
+                        detail: m.detail_message(),
+                        host: m.host,
+                        port: m.port,
+                        fingerprint: m.presented_fingerprint,
+                    };
+                }
+                ConnectionState::Offline {
+                    detail: format!("经跳板与 {}:{} 握手失败: {}", hop.hostname, hop.port, e),
+                }
             })
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {

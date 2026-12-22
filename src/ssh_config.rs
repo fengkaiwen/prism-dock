@@ -51,7 +51,11 @@ pub fn discover_servers_from_str(content: &str, home_dir: &Path) -> Vec<ServerCo
     let resolver = HostResolver {
         parsed: parsed_cfg,
         blocks: &raw_blocks,
-        current_user: std::env::var("USER").unwrap_or_else(|_| "root".to_string()),
+        current_user: std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "root".to_string()),
         home_dir,
     };
 
@@ -184,6 +188,7 @@ impl HostResolver<'_> {
                 })
                 .unwrap_or_default(),
             identities_only: block.and_then(|b| b.identities_only).unwrap_or(false),
+            host_key_alias: block.and_then(|b| b.host_key_alias.clone()),
         };
         let mut proxy_jump = block.and_then(|b| b.proxy_jump.clone());
 
@@ -208,6 +213,9 @@ impl HostResolver<'_> {
             }
             if let Some(io) = params.identities_only {
                 hop.identities_only = io;
+            }
+            if let Some(hka) = params.host_key_alias {
+                hop.host_key_alias = Some(hka);
             }
             if params.proxy_jump.is_some() {
                 proxy_jump = params.proxy_jump;

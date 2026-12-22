@@ -15,6 +15,8 @@ pub struct SshHop {
     pub user: String,
     pub identity_files: Vec<PathBuf>,
     pub identities_only: bool,
+    /// OpenSSH `HostKeyAlias`, used for `known_hosts` verification when present.
+    pub host_key_alias: Option<String>,
 }
 
 /// A way to reach a node: optional `ProxyJump` chain (in connection order) followed by the target.
@@ -69,6 +71,7 @@ impl ServerConfig {
                 user: self.user.clone(),
                 identity_files: self.identity_files.clone(),
                 identities_only: self.identities_only,
+                host_key_alias: None,
             },
             jumps: Vec::new(),
         }]
@@ -101,6 +104,12 @@ pub enum ConnectionState {
     MissingKey {
         missing_path: String,
     },
+    HostKeyChanged {
+        detail: String,
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
     AuthFailed {
         detail: String,
     },
@@ -122,6 +131,7 @@ impl ConnectionState {
             ConnectionState::Connecting => "连接中...".to_string(),
             ConnectionState::Online { rtt_ms, .. } => format!("在线 · {}ms", rtt_ms),
             ConnectionState::MissingKey { .. } => "密钥缺失".to_string(),
+            ConnectionState::HostKeyChanged { .. } => "指纹变更".to_string(),
             ConnectionState::AuthFailed { .. } => "认证失败".to_string(),
             ConnectionState::Timeout { .. } => "连接超时".to_string(),
             ConnectionState::Offline { .. } => "离线/异常".to_string(),
@@ -132,7 +142,8 @@ impl ConnectionState {
         match self {
             ConnectionState::Connecting | ConnectionState::Online { .. } => None,
             ConnectionState::MissingKey { missing_path } => Some(missing_path.as_str()),
-            ConnectionState::AuthFailed { detail }
+            ConnectionState::HostKeyChanged { detail, .. }
+            | ConnectionState::AuthFailed { detail }
             | ConnectionState::Timeout { detail }
             | ConnectionState::Offline { detail } => Some(detail.as_str()),
         }
@@ -420,6 +431,13 @@ pub enum BackendCommand {
     ReloadSshConfig,
     ReconnectNode {
         alias: String,
+    },
+    /// Remove stale `known_hosts` entry for `(host, port)` after user confirms host reinstall,
+    /// then trigger reconnect so TOFU records the new key.
+    TrustNewHostKey {
+        alias: String,
+        host: String,
+        port: u16,
     },
     StartContainerLogs {
         alias: String,

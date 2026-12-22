@@ -241,16 +241,16 @@ impl ToolInvocation {
         let sudo = if ssh_user == "root" { "" } else { "sudo -n " };
         match self {
             ToolInvocation::ContainerLogs { container, tail, .. } => {
-                Some(format!("docker logs --tail {} --timestamps {} 2>&1", tail, container))
+                Some(format!("docker logs --tail {} --timestamps -- {} 2>&1", tail, container))
             }
             ToolInvocation::Diagnose { kind, target, lines, .. } => {
                 diagnose_command(kind, target.as_deref(), *lines).ok()
             }
             ToolInvocation::ContainerAction { container, action, .. } => {
-                Some(format!("docker {} {}", action, container))
+                Some(format!("docker {} -- {}", action, container))
             }
             ToolInvocation::ServiceAction { unit, action, .. } => {
-                Some(format!("{}systemctl {} {}", sudo, action, unit))
+                Some(format!("{}systemctl {} -- {}", sudo, action, unit))
             }
             ToolInvocation::RunShell { command, .. } => Some(command.clone()),
             _ => None,
@@ -280,12 +280,12 @@ pub fn diagnose_command(kind: &str, target: Option<&str>, lines: u32) -> Result<
         "disk_usage" => "df -hT -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null || df -h".into(),
         "top_processes" => "ps -eo pid,user,%cpu,%mem,rss,etime,comm --sort=-%cpu | head -n 21".into(),
         "memory" => "free -h".into(),
-        "service_status" => format!("systemctl status {} --no-pager -l 2>&1 | head -n 60", need_target(kind)?),
+        "service_status" => format!("systemctl status --no-pager -l -- {} 2>&1 | head -n 60", need_target(kind)?),
         "journal" => format!("journalctl -u {} -n {} --no-pager 2>&1", need_target(kind)?, lines),
         "dmesg_tail" => format!("dmesg -T 2>/dev/null | tail -n {} || echo '无权限读取 dmesg'", lines),
         "listening_ports" => "ss -tulnp 2>/dev/null || ss -tuln".into(),
         "docker_inspect" => format!(
-            "docker inspect {} --format '{{{{json .State}}}} {{{{json .Config.Image}}}} {{{{json .HostConfig.RestartPolicy}}}} {{{{json .NetworkSettings.Ports}}}}' 2>&1",
+            "docker inspect --format '{{{{json .State}}}} {{{{json .Config.Image}}}} {{{{json .HostConfig.RestartPolicy}}}} {{{{json .NetworkSettings.Ports}}}}' -- {} 2>&1",
             need_target(kind)?
         ),
         "uptime" => "uptime; cat /proc/loadavg".into(),
@@ -334,6 +334,7 @@ mod tests {
         assert!(diagnose_command("rm", None, 10).is_err());
         assert!(diagnose_command("journal", None, 10).is_err());
         assert!(diagnose_command("journal", Some("x; rm"), 10).is_err());
+        assert!(diagnose_command("service_status", Some("-Hroot@evil"), 10).is_err());
         assert_eq!(diagnose_command("journal", Some("nginx"), 9999).unwrap(), "journalctl -u nginx -n 500 --no-pager 2>&1");
         assert!(diagnose_command("docker_inspect", Some("web"), 1).unwrap().contains("{{json .State}}"));
         assert!(!diagnose_command("docker_inspect", Some("web"), 1).unwrap().contains("Env"));
@@ -343,8 +344,8 @@ mod tests {
     #[test]
     fn remote_command_uses_sudo_for_non_root() {
         let inv = ToolInvocation::ServiceAction { alias: "a".into(), unit: "nginx".into(), action: "restart".into() };
-        assert_eq!(inv.remote_command("ubuntu").unwrap(), "sudo -n systemctl restart nginx");
-        assert_eq!(inv.remote_command("root").unwrap(), "systemctl restart nginx");
+        assert_eq!(inv.remote_command("ubuntu").unwrap(), "sudo -n systemctl restart -- nginx");
+        assert_eq!(inv.remote_command("root").unwrap(), "systemctl restart -- nginx");
         assert_eq!(tool_definitions().len(), 12);
     }
 }

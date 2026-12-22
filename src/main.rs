@@ -6,6 +6,7 @@ mod collector_host;
 mod correlator;
 mod model;
 mod ssh_config;
+mod ssh_host_key;
 mod ssh_manage;
 mod ssh_worker;
 mod theme;

@@ -84,9 +84,44 @@ impl AgentSettings {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| format!("写入 agent.json 失败: {}", e))
+        write_private_file(&path, &json).map_err(|e| format!("写入 agent.json 失败: {}", e))
     }
 
+}
+
+/// Writes `content` to `path` with mode `0600` on Unix (important when `plaintext_api_key` fallback is used).
+fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        drop(f);
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            f.write_all(content.as_bytes())?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
 }
 
 /// Keyring first, plaintext fallback.
@@ -175,5 +210,20 @@ mod tests {
             assert!(!p.model.is_empty(), "{}", p.id);
         }
         assert!(preset_by_id("deepseek").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_uses_mode_600() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!(
+            "prism-dock-agent-cfg-{}-{}.json",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        write_private_file(&p, r#"{"plaintext_api_key":"secret"}"#).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(mode, 0o600);
     }
 }

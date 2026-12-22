@@ -213,6 +213,11 @@ pub enum Message {
     SearchFilterChanged(String),
     ReloadConfigClicked,
     ReconnectClicked(String),
+    TrustNewHostKey {
+        alias: String,
+        host: String,
+        port: u16,
+    },
     // Theme & Liquid Glass controls
     ToggleLightDarkClicked,
     GlassAlphaSliderChanged(f32),
@@ -438,6 +443,12 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::TrustNewHostKey { alias, host, port } => {
+            if let Some(ref tx) = state.cmd_tx {
+                let _ = tx.send(BackendCommand::TrustNewHostKey { alias, host, port });
+            }
+            Task::none()
+        }
         Message::ToggleLightDarkClicked => {
             state.prefs.toggle_light_dark();
             Task::none()
@@ -531,7 +542,18 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                 if f.is_submitting {
                     return Task::none();
                 }
-                let port_num = f.port.trim().parse::<u16>().unwrap_or(22);
+                let port_num = if f.port.trim().is_empty() {
+                    22
+                } else {
+                    match f.port.trim().parse::<u16>() {
+                        Ok(p) if p >= 1 => p,
+                        _ => {
+                            f.error_text =
+                                Some("SSH 端口必须是 1 到 65535 之间的数字".to_string());
+                            return Task::none();
+                        }
+                    }
+                };
                 if f.hostname.trim().is_empty() {
                     f.error_text = Some("请输入远端服务器的 IP 地址或域名".to_string());
                     return Task::none();
@@ -547,6 +569,10 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     f.error_text = Some("请输入服务器一次性登录密码以自动部署生成的公钥".to_string());
                     return Task::none();
                 }
+                let Some(ref tx) = state.cmd_tx else {
+                    f.error_text = Some("后台服务正在初始化，请稍后再试".to_string());
+                    return Task::none();
+                };
 
                 f.is_submitting = true;
                 f.step = 1;
@@ -565,9 +591,7 @@ pub fn update(state: &mut MonitorApp, message: Message) -> Task<Message> {
                     password: f.password.clone(),
                     comment_note: f.comment_note.trim().to_string(),
                 };
-                if let Some(ref tx) = state.cmd_tx {
-                    let _ = tx.send(BackendCommand::ProvisionNewServer(req));
-                }
+                let _ = tx.send(BackendCommand::ProvisionNewServer(req));
             }
             Task::none()
         }
@@ -1280,6 +1304,7 @@ fn view_sidebar_node_card<'a>(
         ConnectionState::Online { rtt_ms, .. } => (pal.success, format!("{}ms", rtt_ms)),
         ConnectionState::Connecting => (pal.warning, "连接中".to_string()),
         ConnectionState::MissingKey { .. } => (pal.destructive, "缺密钥".to_string()),
+        ConnectionState::HostKeyChanged { .. } => (pal.destructive, "指纹变更".to_string()),
         ConnectionState::AuthFailed { .. } => (pal.destructive, "认证失败".to_string()),
         ConnectionState::Timeout { .. } => (pal.destructive, "超时".to_string()),
         ConnectionState::Offline { .. } => (pal.destructive, "离线".to_string()),
@@ -1538,7 +1563,10 @@ fn view_main_workspace(
     let sub_bar = view_segmented_toolbar(node, state.active_tab, &state.search_query, layout, pal);
     col = col.push(sub_bar);
 
-    let main_body: Element<'_, Message> = if !node.connection.is_online() {
+    let main_body: Element<'_, Message> = if matches!(node.connection, ConnectionState::Connecting)
+    {
+        view_connecting_card(node, pal)
+    } else if !node.connection.is_online() {
         view_offline_diagnostic(node, pal)
     } else {
         match state.active_tab {
@@ -1821,13 +1849,49 @@ fn view_segmented_toolbar<'a>(
     }
 }
 
-fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
-    let is_connecting = matches!(node.connection, ConnectionState::Connecting);
-    let accent = if is_connecting {
-        pal.warning
+fn view_connecting_card(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let route_suffix = if node.config.shows_route() {
+        format!("\n尝试线路 (按优先级): {}", node.config.routes_summary())
     } else {
-        pal.destructive
+        String::new()
     };
+
+    let card = container(
+        column![
+            row![
+                text("●").size(16).color(pal.warning),
+                text(format!("正在连接 `{}` ...", node.config.alias))
+                    .size(16.5)
+                    .color(pal.fg),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "连接地址: {}@{}:{}{}",
+                node.config.user, node.config.hostname, node.config.port, route_suffix
+            ))
+            .size(12.5)
+            .color(pal.fg_secondary)
+            .font(MONO_FONT),
+            text("正在建立加密 SSH 连接并获取服务器状态，通常需要几秒钟。")
+                .size(12.5)
+                .color(pal.fg_muted),
+        ]
+        .spacing(12)
+        .max_width(560.0),
+    )
+    .padding(24)
+    .style(move |_t| glass_card_style(pal));
+
+    container(card)
+        .padding(28)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'_, Message> {
+    let accent = pal.destructive;
 
     let key_summary = if node.config.identity_files.is_empty() {
         "默认 (~/.ssh/id_ed25519 或 ssh-agent)".to_string()
@@ -1843,7 +1907,7 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
     let detail = node
         .connection
         .detail_message()
-        .unwrap_or("正在建立加密 SSH 会话并启动无侵入只读采样流...");
+        .unwrap_or("连接已中断，请点击重试或检查服务器网络状态。");
 
     let route_suffix = if node.config.shows_route() {
         format!(
@@ -1854,17 +1918,52 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
         String::new()
     };
 
+    let title_text = if matches!(node.connection, ConnectionState::HostKeyChanged { .. }) {
+        format!("安全警告：节点 `{}` 身份指纹已变化", node.config.alias)
+    } else {
+        format!(
+            "节点 `{}` 当前无法连接 — {}",
+            node.config.alias,
+            node.connection.short_label()
+        )
+    };
+
+    let mut actions = Row::new()
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .push(ghost_border_button(
+            "立即重试连接",
+            Message::ReconnectClicked(node.config.alias.clone()),
+            pal.primary,
+            pal,
+        ));
+
+    if let ConnectionState::HostKeyChanged { host, port, .. } = &node.connection {
+        actions = actions.push(ghost_border_button(
+            "确认已重装，信任新指纹并重连",
+            Message::TrustNewHostKey {
+                alias: node.config.alias.clone(),
+                host: host.clone(),
+                port: *port,
+            },
+            pal.warning,
+            pal,
+        ));
+    }
+
+    actions = actions
+        .push(space::horizontal())
+        .push(destructive_filled_button(
+            "一键删除本机私钥与连接配置",
+            Message::RequestDeleteServer(node.config.alias.clone()),
+            pal,
+        ));
+
     let card = container(
         column![
             row![
                 text("●").size(16).color(accent),
-                text(format!(
-                    "节点 `{}` 当前无法直连 — {}",
-                    node.config.alias,
-                    node.connection.short_label()
-                ))
-                .size(16.5)
-                .color(pal.fg),
+                text(title_text).size(16.5).color(pal.fg),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1894,22 +1993,7 @@ fn view_offline_diagnostic(node: &NodeViewState, pal: GlassPalette) -> Element<'
             text("异常节点已在独立异步协程中隔离，不影响其他在线服务器的实时曲线采集。若该服务器已废弃，可一键清理其本机私钥与 ~/.ssh/config 连接。")
                 .size(11.5)
                 .color(pal.fg_muted),
-            row![
-                ghost_border_button(
-                    "立即重试连接",
-                    Message::ReconnectClicked(node.config.alias.clone()),
-                    pal.primary,
-                    pal
-                ),
-                space::horizontal(),
-                destructive_filled_button(
-                    "一键删除本机私钥与连接配置",
-                    Message::RequestDeleteServer(node.config.alias.clone()),
-                    pal
-                ),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
+            actions,
         ]
         .spacing(12)
         .max_width(660.0),
@@ -2555,13 +2639,20 @@ fn view_containers_section<'a>(
 
     for (project, group_items) in compose_groups {
         let running_in_group = group_items.iter().filter(|c| c.is_running()).count();
+        let group_color = if running_in_group == group_items.len() {
+            pal.success
+        } else if running_in_group == 0 {
+            pal.destructive
+        } else {
+            pal.warning
+        };
         let mut group_col = column![row![
             text(format!("Compose 项目组: {}", project))
                 .size(13)
                 .color(pal.primary),
             tinted_pill(
                 format!("{} / {} 运行中", running_in_group, group_items.len()),
-                pal.success,
+                group_color,
                 pal
             ),
         ]
@@ -2637,10 +2728,10 @@ fn view_single_container_row<'a>(
         left_badges = left_badges.push(tinted_pill("Host直通网络", pal.warning, pal));
     }
     if let Some(ref h) = c.health {
-        let hc = if h == "healthy" {
-            pal.success
-        } else {
-            pal.destructive
+        let hc = match h.as_str() {
+            "healthy" => pal.success,
+            "starting" => pal.warning,
+            _ => pal.destructive,
         };
         left_badges = left_badges.push(tinted_pill(format!("健康: {}", h), hc, pal));
     }
@@ -2774,7 +2865,11 @@ fn view_ports_section<'a>(
             .size(15)
             .color(pal.fg)
             .wrapping(text::Wrapping::WordOrGlyph),
-        tinted_pill(format!("外部可达 {}", pub_cnt), pal.success, pal),
+        tinted_pill(
+            format!("外部可达 {}", pub_cnt),
+            if pub_cnt > 0 { pal.warning } else { pal.fg_secondary },
+            pal,
+        ),
         tinted_pill(format!("本机回环 {}", loop_cnt), pal.data_1, pal),
         tinted_pill(format!("宿主机原生 {}", native_cnt), pal.data_5, pal),
     ]
@@ -3384,7 +3479,7 @@ fn view_delete_confirm_dialog<'a>(
 
     if is_deleting {
         col = col.push(text("正在执行安全清理与备份...").size(12).color(pal.warning));
-    } else {
+    } else if plan_res.is_ok() {
         col = col.push(
             row![
                 space::horizontal(),
@@ -3394,6 +3489,15 @@ fn view_delete_confirm_dialog<'a>(
                     Message::ConfirmExecuteDeleteServer(alias.to_string()),
                     pal
                 ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    } else {
+        col = col.push(
+            row![
+                space::horizontal(),
+                ghost_border_button("关闭", Message::CloseOverlay, pal.fg_secondary, pal),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -3707,8 +3811,7 @@ fn modal_dialog_style(pal: GlassPalette) -> container::Style {
 
 fn exposure_color(exp: PortExposureKind, pal: GlassPalette) -> Color {
     match exp {
-        PortExposureKind::Public => pal.success,
-        PortExposureKind::HostNetworkPublic => pal.warning,
+        PortExposureKind::Public | PortExposureKind::HostNetworkPublic => pal.warning,
         PortExposureKind::Loopback => pal.data_1,
         PortExposureKind::ContainerInternal => pal.fg_secondary,
     }

@@ -1,32 +1,35 @@
 use crate::ssh_config::user_home_dir;
+use crate::ssh_host_key::{
+    prefer_known_host_key_algorithms, remove_known_hosts_entries, SshClientHandler,
+};
 use chrono::Local;
 use russh::keys::{
     key::PrivateKeyWithHashAlg,
     load_secret_key,
     ssh_key::{Algorithm, LineEnding, PrivateKey},
-    PublicKeyOrCertificate,
 };
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-struct ProvisionSshHandler;
-
-impl russh::client::Handler for ProvisionSshHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+/// Overwrite sensitive UTF-8 string bytes with zeroes before freeing.
+fn scrub_string(s: &mut String) {
+    // SAFETY: writing zeroes to owned byte buffer does not violate alignment or bounds, and the
+    // string is immediately cleared so no invalid UTF-8 is ever observed.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
     }
+    s.clear();
+    s.shrink_to_fit();
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProvisionRequest {
     pub alias: String,
     pub hostname: String,
@@ -36,10 +39,32 @@ pub struct ProvisionRequest {
     pub comment_note: String,
 }
 
+impl fmt::Debug for ProvisionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionRequest")
+            .field("alias", &self.alias)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("comment_note", &self.comment_note)
+            .finish()
+    }
+}
+
+impl Drop for ProvisionRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.password);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeletionPlan {
     pub alias: String,
     pub hostname: String,
+    pub port: u16,
+    pub host_key_alias: Option<String>,
+    pub known_hosts_shared: bool,
     pub exclusive_keys_to_remove: Vec<PathBuf>,
     pub protected_shared_keys: Vec<(PathBuf, String)>,
     pub missing_keys: Vec<PathBuf>,
@@ -97,8 +122,11 @@ pub fn analyze_server_deletion_in_str(
     let blocks = parse_all_raw_blocks(config_content, home_dir);
 
     let mut target_hostname = target_alias.to_string();
+    let mut target_port: u16 = 22;
+    let mut target_host_key_alias: Option<String> = None;
     let mut target_keys: Vec<PathBuf> = Vec::new();
     let mut other_referenced_keys: HashSet<PathBuf> = HashSet::new();
+    let mut other_known_hosts_targets: HashSet<(String, u16)> = HashSet::new();
     let mut found = false;
 
     for b in &blocks {
@@ -108,26 +136,46 @@ pub fn analyze_server_deletion_in_str(
             .iter()
             .filter(|a| a.as_str() != target_alias)
             .collect();
+        let b_kh_target = match b.host_key_alias.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hka) => (hka.to_string(), 22u16),
+            None => (
+                b.hostname
+                    .clone()
+                    .or_else(|| b.aliases.first().cloned())
+                    .unwrap_or_default(),
+                b.port.unwrap_or(22),
+            ),
+        };
 
         if matches_target {
             found = true;
             if let Some(ref h) = b.hostname {
                 target_hostname = h.clone();
             }
+            if let Some(p) = b.port {
+                target_port = p;
+            }
+            if b.host_key_alias.is_some() {
+                target_host_key_alias = b.host_key_alias.clone();
+            }
             for k in &b.identity_files {
                 if !target_keys.contains(k) {
                     target_keys.push(k.clone());
                 }
             }
-            // If this Host line has sibling aliases (e.g. `Host srv1 srv2`), keys are still shared with siblings
+            // If this Host line has sibling aliases (e.g. `Host srv1 srv2`), keys and known_hosts are still shared with siblings
             if !other_aliases.is_empty() {
                 for k in &b.identity_files {
                     other_referenced_keys.insert(k.clone());
                 }
+                other_known_hosts_targets.insert(b_kh_target);
             }
         } else {
             for k in &b.identity_files {
                 other_referenced_keys.insert(k.clone());
+            }
+            if !b_kh_target.0.is_empty() {
+                other_known_hosts_targets.insert(b_kh_target);
             }
         }
     }
@@ -178,9 +226,22 @@ pub fn analyze_server_deletion_in_str(
         }
     }
 
+    let target_kh = match target_host_key_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hka) => (hka.to_string(), 22u16),
+        None => (target_hostname.clone(), target_port),
+    };
+    let known_hosts_shared = other_known_hosts_targets.contains(&target_kh);
+
     Ok(DeletionPlan {
         alias: target_alias.to_string(),
         hostname: target_hostname,
+        port: target_port,
+        host_key_alias: target_host_key_alias,
+        known_hosts_shared,
         exclusive_keys_to_remove,
         protected_shared_keys,
         missing_keys,
@@ -242,13 +303,18 @@ pub async fn execute_server_deletion(alias: &str) -> Result<String, String> {
         }
     }
 
-    // 4. Clean known_hosts entry via `ssh-keygen -R`
-    if known_hosts_path.exists() && !plan.hostname.is_empty() {
-        let _ = silent_cmd("ssh-keygen")
-            .arg("-R")
-            .arg(&plan.hostname)
-            .output()
-            .await;
+    // 4. Clean known_hosts entry for the exact `(host, port)` / `HostKeyAlias` only if no other Host shares it
+    if known_hosts_path.exists() && !plan.hostname.is_empty() && !plan.known_hosts_shared {
+        let (kh_host, kh_port) = match plan
+            .host_key_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hka) => (hka, 22u16),
+            None => (plan.hostname.as_str(), plan.port),
+        };
+        let _ = remove_known_hosts_entries(kh_host, kh_port, &known_hosts_path).await;
     }
 
     Ok(format!(
@@ -355,8 +421,7 @@ where
     .await;
 
     // Immediately scrub password from memory regardless of outcome
-    req.password.clear();
-    req.password.shrink_to_fit();
+    scrub_string(&mut req.password);
 
     if let Err(err) = deploy_res {
         // Rollback newly created orphan key files on failure
@@ -365,10 +430,25 @@ where
         return Err(err);
     }
 
-    // ── Step 3/4: Append Host block to `~/.ssh/config` & register with ssh-agent ──
+    // ── Step 3/4: Verify passwordless public-key login BEFORE writing `~/.ssh/config` ──
+    // Verifying first ensures the 2s config watcher never picks up a half-provisioned node,
+    // and failures roll back cleanly without leaving stale config entries.
     on_step(
         3,
-        "第 3/4 步：正在写入本机 ~/.ssh/config 并注册 ssh-agent...".to_string(),
+        "第 3/4 步：正在校验新私钥免密直连（验证通过后才会写入本机配置）...".to_string(),
+    );
+
+    if let Err(err) = verify_passwordless_login(&req.hostname, req.port, &req.user, &priv_path).await
+    {
+        let _ = fs::remove_file(&priv_path);
+        let _ = fs::remove_file(&pub_path);
+        return Err(format!("{}（已自动清理本机临时密钥，可直接重试）", err));
+    }
+
+    // ── Step 4/4: Append Host block to `~/.ssh/config` & register with ssh-agent ──
+    on_step(
+        4,
+        "第 4/4 步：正在写入本机 ~/.ssh/config 并接入实时监控面板...".to_string(),
     );
 
     let key_tilde_path = match priv_path.file_name().and_then(|n| n.to_str()) {
@@ -381,8 +461,19 @@ where
         format!("{} ({}@{})", req.comment_note, req.user, req.hostname)
     };
 
+    // Re-read config right before writing so concurrent edits are preserved.
+    let latest_cfg = fs::read_to_string(&config_path).unwrap_or_else(|_| existing_cfg.clone());
+    if host_alias_exists_in_config(&latest_cfg, &req.alias) {
+        let _ = fs::remove_file(&priv_path);
+        let _ = fs::remove_file(&pub_path);
+        return Err(format!(
+            "~/.ssh/config 中已存在同名别名 `{}`，已回滚临时密钥",
+            req.alias
+        ));
+    }
+
     let new_cfg = append_host_block_to_config(
-        &existing_cfg,
+        &latest_cfg,
         &req.alias,
         &req.hostname,
         req.port,
@@ -390,24 +481,16 @@ where
         &key_tilde_path,
         &header_note,
     );
-    write_file_mode_600(&config_path, &new_cfg)
-        .map_err(|e| format!("写入 ~/.ssh/config 失败: {}", e))?;
+    if let Err(e) = write_file_mode_600(&config_path, &new_cfg) {
+        let _ = fs::remove_file(&priv_path);
+        let _ = fs::remove_file(&pub_path);
+        return Err(format!("写入 ~/.ssh/config 失败（已回滚临时密钥）: {}", e));
+    }
 
     // Best-effort load into local ssh-agent so terminal `ssh <alias>` works right away too
-    let _ = silent_cmd("ssh-add")
-        .arg(&priv_path)
-        .output()
-        .await;
+    let _ = silent_cmd("ssh-add").arg(&priv_path).output().await;
 
-    // ── Step 4/4: Verify passwordless public-key login ──
-    on_step(
-        4,
-        "第 4/4 步：正在校验新私钥免密直连并接入实时监控面板...".to_string(),
-    );
-
-    verify_passwordless_login(&req.hostname, req.port, &req.user, &priv_path).await?;
-
-    Ok((req.alias, priv_path))
+    Ok((req.alias.clone(), priv_path))
 }
 
 async fn deploy_pubkey_with_password(
@@ -419,13 +502,20 @@ async fn deploy_pubkey_with_password(
 ) -> Result<(), String> {
     let mut ssh_cfg = russh::client::Config::default();
     ssh_cfg.inactivity_timeout = Some(Duration::from_secs(15));
+    prefer_known_host_key_algorithms(&mut ssh_cfg, hostname, port);
     let ssh_cfg = Arc::new(ssh_cfg);
 
-    let connect_fut = russh::client::connect(ssh_cfg, (hostname, port), ProvisionSshHandler);
+    let (handler, mismatch_slot) = SshClientHandler::new(hostname, port, true);
+    let connect_fut = russh::client::connect(ssh_cfg, (hostname, port), handler);
     let mut session = tokio::time::timeout(Duration::from_secs(10), connect_fut)
         .await
         .map_err(|_| format!("连接 {}:{} 超时 (10s)，请检查 IP、端口及防火墙", hostname, port))?
-        .map_err(|e| format!("无法连接到 {}:{}: {}", hostname, port, e))?;
+        .map_err(|e| {
+            if let Some(m) = mismatch_slot.lock().ok().and_then(|mut g| g.take()) {
+                return m.detail_message();
+            }
+            format!("无法连接到 {}:{}: {}", hostname, port, e)
+        })?;
 
     let auth_res = tokio::time::timeout(
         Duration::from_secs(10),
@@ -486,13 +576,21 @@ async fn verify_passwordless_login(
         .map_err(|e| format!("加载新生成私钥失败: {}", e))?;
     let mut ssh_cfg = russh::client::Config::default();
     ssh_cfg.inactivity_timeout = Some(Duration::from_secs(10));
+    prefer_known_host_key_algorithms(&mut ssh_cfg, hostname, port);
+    // Strict check (allow_tofu=false): host key must match what was verified/learned in step 2.
+    let (handler, mismatch_slot) = SshClientHandler::new(hostname, port, false);
     let mut session = tokio::time::timeout(
         Duration::from_secs(8),
-        russh::client::connect(Arc::new(ssh_cfg), (hostname, port), ProvisionSshHandler),
+        russh::client::connect(Arc::new(ssh_cfg), (hostname, port), handler),
     )
     .await
     .map_err(|_| "免密回连验证超时".to_string())?
-    .map_err(|e| format!("免密回连失败: {}", e))?;
+    .map_err(|e| {
+        if let Some(m) = mismatch_slot.lock().ok().and_then(|mut g| g.take()) {
+            return m.detail_message();
+        }
+        format!("免密回连失败: {}", e)
+    })?;
 
     let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(secret_key), None);
     let auth = session
@@ -515,6 +613,8 @@ async fn verify_passwordless_login(
 struct ScannedBlock {
     aliases: Vec<String>,
     hostname: Option<String>,
+    port: Option<u16>,
+    host_key_alias: Option<String>,
     identity_files: Vec<PathBuf>,
 }
 
@@ -543,6 +643,10 @@ fn parse_all_raw_blocks(content: &str, home_dir: &Path) -> Vec<ScannedBlock> {
         } else if let Some(curr) = blocks.last_mut() {
             if key.eq_ignore_ascii_case("HostName") {
                 curr.hostname = Some(val.trim_matches('"').to_string());
+            } else if key.eq_ignore_ascii_case("Port") {
+                curr.port = val.trim_matches('"').parse::<u16>().ok();
+            } else if key.eq_ignore_ascii_case("HostKeyAlias") {
+                curr.host_key_alias = Some(val.trim_matches('"').to_string());
             } else if key.eq_ignore_ascii_case("IdentityFile") {
                 curr.identity_files.push(expand_tilde_path(val, home_dir));
             }
@@ -843,5 +947,48 @@ Host default-key-srv
         assert!(host_alias_exists_in_config(&out, "prod-2"));
         assert!(out.contains("Port 2222"));
         assert!(out.contains("IdentityFile ~/.ssh/id_ed25519_prod_2"));
+    }
+
+    #[test]
+    fn test_provision_request_debug_redacts_password() {
+        let req = ProvisionRequest {
+            alias: "demo".into(),
+            hostname: "1.2.3.4".into(),
+            port: 22,
+            user: "root".into(),
+            password: "SuperSecretPassword!".into(),
+            comment_note: String::new(),
+        };
+        let dbg = format!("{:?}", req);
+        assert!(!dbg.contains("SuperSecretPassword!"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_deletion_plan_tracks_port_and_shared_known_hosts() {
+        let cfg = r#"
+Host node-a
+    HostName 10.0.0.5
+    Port 2222
+    IdentityFile ~/.ssh/id_a
+
+Host node-b
+    HostName 10.0.0.5
+    Port 2222
+    IdentityFile ~/.ssh/id_b
+
+Host node-c
+    HostName 10.0.0.5
+    Port 22
+    IdentityFile ~/.ssh/id_c
+"#;
+        let home = Path::new("/home/demo");
+        let plan_a = analyze_server_deletion_in_str(cfg, "node-a", home).unwrap();
+        assert_eq!(plan_a.port, 2222);
+        assert!(plan_a.known_hosts_shared);
+
+        let plan_c = analyze_server_deletion_in_str(cfg, "node-c", home).unwrap();
+        assert_eq!(plan_c.port, 22);
+        assert!(!plan_c.known_hosts_shared);
     }
 }
