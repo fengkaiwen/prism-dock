@@ -1174,6 +1174,8 @@ async fn forward_and_snapshot(
                         BackendEvent::NodeConnectionChanged { alias, state } => {
                             snaps.entry(alias.clone()).or_default().connection =
                                 Some(state.clone());
+                            let is_retry_connecting = matches!(state, ConnectionState::Connecting)
+                                && offline_since.contains_key(alias);
                             if state.is_online() {
                                 has_ever_connected.insert(alias.clone());
                                 offline_since.remove(alias);
@@ -1191,7 +1193,12 @@ async fn forward_and_snapshot(
                                 h.append_event(te);
                                 extra_events_recorded = true;
                             }
-                            aliases_to_eval.push(alias.clone());
+                            // Keep prior failure report & active alerts intact during reconnect
+                            // attempts so `Timeout/HostKeyChanged -> Connecting -> ...` never
+                            // resolves and re-fires desktop/webhook notifications on every retry.
+                            if !is_retry_connecting {
+                                aliases_to_eval.push(alias.clone());
+                            }
                         }
                         BackendEvent::NodeHostUpdated {
                             alias,
@@ -1899,24 +1906,34 @@ async fn update_node_status(
 ) {
     {
         let mut guard = tray_stats.write().await;
-        let level = match &state {
-            ConnectionState::Online { .. } | ConnectionState::Connecting => HealthLevel::Healthy,
-            ConnectionState::HostKeyChanged { .. }
-            | ConnectionState::MissingKey { .. }
-            | ConnectionState::AuthFailed { .. } => HealthLevel::Critical,
-            ConnectionState::Timeout { .. } | ConnectionState::Offline { .. } => {
-                HealthLevel::Warning
-            }
-        };
-        guard.insert(
-            alias.to_string(),
-            TrayNodeSummary {
-                alias: alias.to_string(),
-                online: state.is_online(),
-                level,
-                summary: state.short_label(),
-            },
-        );
+        // Preserve existing abnormal tray badge during transient reconnect attempts
+        let preserve_abnormal = matches!(state, ConnectionState::Connecting)
+            && guard
+                .get(alias)
+                .map(|prev| prev.level != HealthLevel::Healthy)
+                .unwrap_or(false);
+        if !preserve_abnormal {
+            let level = match &state {
+                ConnectionState::Online { .. } | ConnectionState::Connecting => {
+                    HealthLevel::Healthy
+                }
+                ConnectionState::HostKeyChanged { .. }
+                | ConnectionState::MissingKey { .. }
+                | ConnectionState::AuthFailed { .. } => HealthLevel::Critical,
+                ConnectionState::Timeout { .. } | ConnectionState::Offline { .. } => {
+                    HealthLevel::Warning
+                }
+            };
+            guard.insert(
+                alias.to_string(),
+                TrayNodeSummary {
+                    alias: alias.to_string(),
+                    online: state.is_online(),
+                    level,
+                    summary: state.short_label(),
+                },
+            );
+        }
     }
     let _ = event_tx
         .send(BackendEvent::NodeConnectionChanged {
