@@ -165,7 +165,6 @@ let nextLocalId = 1;
 const uid = () => nextLocalId++;
 
 const DEFAULT_ALERT_SETTINGS: AlertSettings = {
-  desktop_enabled: true,
   notify_warning: true,
   cooldown_mins: 30,
   thresholds: {

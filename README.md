@@ -71,7 +71,7 @@
 
 5. **健康引擎、持久化历史与多通道告警**
    - 内置节点健康评估引擎（正常 / 预警 / 异常分级、OOM 与容器重启检测、系统盘写满天数预测）及本地持久化存储，支持 **5 分钟 / 30 分钟 / 24 小时 / 7 天** `uPlot` 交互式悬停趋势图与 24 小时事件时间线。
-   - 支持系统桌面通知、系统托盘状态红黄绿徽标，以及 **企业微信 / 钉钉（加签）/ 飞书（加签）** 群机器人 Webhook 告警与静默冷却。
+   - 支持应用内健康告警、系统托盘状态红黄绿徽标，以及 **企业微信 / 钉钉（加签）/ 飞书（加签）** 群机器人 Webhook 告警与静默冷却（不弹系统桌面通知窗，零桌面打扰）。
 
 6. **简洁 / 专业双视图、确定性一键修复与新手接入引导**
    - 顶部一键切换 **「简洁视图 (Simple View)」**（面向非技术用户的白话状态卡与应用卡片）和 **「专业视图 (Pro View)」**（完整曲线、分核、容器与端口拓扑）。
@@ -112,7 +112,7 @@ prism-dock/
 
 - **Zero-Footprint Dual-Channel Telemetry & P7 Performance**: Single-`awk` streaming host telemetry (`/proc`, `df`, throttled `ss -H -tulnp` & `cgroup` cache), tunneled `/var/run/docker.sock` via `direct-streamlocal@openssh.com` (cached `inspect/stats/top`, automatic Docker API negotiation), on-demand container logs, native SSH `ProxyJump` + `HostKeyAlias` route fallback, `known_hosts` TOFU verification, and automatic 60s low-frequency patrol when hidden to tray.
 - **3-Way Port–Container–Service Correlation & GPU Monitoring**: Uncovers ports bound by `network_mode: host` containers, groups Docker Compose stacks, classifies exposure scopes (**Public**, **Host-Direct**, **Loopback**, **Bridge-Internal**, **Native**), and monitors NVIDIA (`nvidia-smi` with per-process container attribution) and AMD (`amdgpu` sysfs) GPUs agentlessly.
-- **Health Engine, Persistent History & Multi-Channel Alerts**: Built-in health evaluation, disk-full forecasting, persistent local metrics/events (5m / 30m / 24h / 7d interactive `uPlot` charts), desktop/tray alerts, and WeCom / DingTalk / Feishu webhooks.
+- **Health Engine, Persistent History & Multi-Channel Alerts**: Built-in health evaluation, disk-full forecasting, persistent local metrics/events (5m / 30m / 24h / 7d interactive `uPlot` charts), in-app/tray status badges, and WeCom / DingTalk / Feishu webhooks.
 - **Simple/Pro Dual Views, Deterministic Quick-Fix & Onboarding**: Plain-language Simple View with deterministic one-click fixes & redacted diagnostic help packets, cloud provider onboarding guides, smart `ssh ...` paste parsing, password / `.pem` / `keyboard-interactive` key bootstrap, and undoable shared-key-safe node removal.
 - **Customer / Operator Dual Modes & Intranet Reverse Relay**: Binding codes (`PRISM-BIND-V1:...`), revocable `authorized_keys`-tagged remote assistance with server-side audit logs, and zero-agent intranet reverse Unix-socket relay tunneling.
 - **Built-In Natural-Language Ops Assistant (BYOK)**: Lightweight native OpenAI-compatible client (`reqwest`, no bloated multi-provider SDKs) supporting DeepSeek, Qwen, Kimi, GLM, OpenAI, Ollama, and custom endpoints, with allowlist-first risk gating, plain-Chinese confirmation cards (two-step for high risk), detached background jobs, secret redaction, and local audit logs.

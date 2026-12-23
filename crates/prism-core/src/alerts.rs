@@ -1,4 +1,4 @@
-//! Alerting engine: deduplication, recovery tracking, OS desktop notifications, and
+//! Alerting engine: deduplication, recovery tracking, and
 //! WeCom (企业微信) / DingTalk (钉钉) / Feishu (飞书) webhook dispatch.
 
 use crate::agent::config::config_dir;
@@ -22,7 +22,6 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AlertSettings {
-    pub desktop_enabled: bool,
     pub notify_warning: bool,
     pub cooldown_mins: u64,
     pub thresholds: HealthThresholds,
@@ -36,7 +35,6 @@ pub struct AlertSettings {
 impl Default for AlertSettings {
     fn default() -> Self {
         Self {
-            desktop_enabled: true,
             notify_warning: true,
             cooldown_mins: 30,
             thresholds: HealthThresholds::default(),
@@ -372,17 +370,13 @@ impl AlertManager {
     }
 }
 
-/// Dispatches an alert to desktop notification + configured webhooks (when `send_webhooks` is true).
+/// Dispatches an alert to configured group webhooks (when `send_webhooks` is true).
 pub async fn dispatch_notification(
     settings: &AlertSettings,
     notif: &AlertNotification,
     send_webhooks: bool,
 ) {
-    if settings.desktop_enabled {
-        send_desktop_notification(&notif.title, &notif.body, notif.level == HealthLevel::Critical)
-            .await;
-    }
-    if !send_webhooks {
+    if !send_webhooks || !settings.has_any_webhook() {
         return;
     }
 
@@ -444,10 +438,6 @@ pub async fn send_test_notification(
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     match channel {
-        AlertChannelKind::Desktop => {
-            send_desktop_notification(&notif.title, &notif.body, false).await;
-            Ok("已发送本机桌面测试通知".into())
-        }
         AlertChannelKind::WeCom => {
             let url = settings.wecom_webhook.trim();
             if url.is_empty() {
@@ -756,67 +746,6 @@ async fn send_feishu(
         }
     }
     Ok(())
-}
-
-/// Best-effort native OS desktop notification across Linux, macOS, and Windows.
-pub async fn send_desktop_notification(title: &str, body: &str, is_critical: bool) {
-    #[cfg(target_os = "linux")]
-    {
-        let urgency = if is_critical { "critical" } else { "normal" };
-        let _ = tokio::process::Command::new("notify-send")
-            .arg("-a")
-            .arg("PrismDock")
-            .arg("-u")
-            .arg(urgency)
-            .arg("--")
-            .arg(title)
-            .arg(body)
-            .output()
-            .await;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = is_critical;
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(body),
-            esc(title)
-        );
-        let _ = tokio::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .await;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = is_critical;
-        let xml_esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
-        };
-        let t = xml_esc(title).replace('\'', "''");
-        let b = xml_esc(body).replace('\'', "''");
-        let ps = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-             $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
-             $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PrismDock').Show($toast)"
-        );
-        let mut cmd = tokio::process::Command::new("powershell");
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let _ = cmd
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .output()
-            .await;
-    }
 }
 
 fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {

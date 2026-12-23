@@ -562,7 +562,6 @@ pub struct TimelineEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertChannelKind {
-    Desktop,
     WeCom,
     DingTalk,
     Feishu,
@@ -571,7 +570,6 @@ pub enum AlertChannelKind {
 impl AlertChannelKind {
     pub fn label(self) -> &'static str {
         match self {
-            AlertChannelKind::Desktop => "系统桌面通知",
             AlertChannelKind::WeCom => "企业微信机器人",
             AlertChannelKind::DingTalk => "钉钉机器人",
             AlertChannelKind::Feishu => "飞书机器人",
