@@ -7,3 +7,7 @@ Thumbs.db
 .idea/
 .vscode/
 vendor-profile.embed.json
+
+ui/node_modules/
+ui/dist/
+src-tauri/gen/

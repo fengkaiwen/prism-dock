@@ -1,4 +1,4 @@
-name: Release Cross-Platform Binaries
+name: Release Cross-Platform Binaries (Tauri v2)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (e.g. v0.1.0) when triggered manually"
+        description: "Release tag (e.g. v0.2.0) when triggered manually"
         required: false
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -23,19 +23,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Tauri Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Build Frontend UI
+        run: npm --prefix ui ci && npm --prefix ui run build
+
+      - name: Run Backend Tests
+        run: cargo test -p prism-core
+
       - name: Build Linux Release Binary
-        run: cargo build --release --locked
+        run: cargo build --release -p prism-dock
 
       - name: Package .tar.gz & .deb
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$VERSION" == "$GITHUB_REF_NAME" ]]; then VERSION="0.1.0"; fi
+          if [[ "$VERSION" == "$GITHUB_REF_NAME" ]]; then VERSION="0.2.0"; fi
           mkdir -p dist
 
-          # 1. Portable .tar.gz
           STAGE_TAR="dist/prism-dock-linux-x86_64"
           mkdir -p "$STAGE_TAR"
           cp target/release/prism-dock LICENSE README.md "$STAGE_TAR/"
@@ -44,14 +59,9 @@ jobs:
           tar -C dist -czf "dist/prism-dock-linux-x86_64.tar.gz" "prism-dock-linux-x86_64"
           rm -rf "$STAGE_TAR"
 
-          # 2. Debian/Ubuntu .deb package
           DEB_ROOT="dist/deb_build"
-          mkdir -p "$DEB_ROOT/DEBIAN"
-          mkdir -p "$DEB_ROOT/usr/bin"
-          mkdir -p "$DEB_ROOT/usr/share/applications"
-          mkdir -p "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
-          mkdir -p "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
-
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
           cp target/release/prism-dock "$DEB_ROOT/usr/bin/prism-dock"
           chmod 755 "$DEB_ROOT/usr/bin/prism-dock"
           cp packaging/prism-dock.desktop "$DEB_ROOT/usr/share/applications/prism-dock.desktop"
@@ -64,10 +74,10 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
+          Depends: libwebkit2gtk-4.1-0, libayatana-appindicator3-1 | libappindicator3-1
           Maintainer: fengkaiwen <https://github.com/fengkaiwen/prism-dock>
           Description: PrismDock - Agentless SSH Server & Docker Real-Time Monitor
-           Native pure-Rust Apple Liquid Glass desktop monitor for multi-server
-           hardware metrics, Docker Compose containers, and host port topologies.
+           Lightweight Tauri v2 (Rust + TypeScript) Apple Liquid Glass desktop monitor.
           EOF
 
           dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/prism-dock_${VERSION}_amd64.deb"
@@ -83,11 +93,22 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Build Frontend UI
+        run: npm --prefix ui ci && npm --prefix ui run build
+
+      - name: Run Backend Tests
+        run: cargo test -p prism-core
+
       - name: Build Windows Release Binary
-        run: cargo build --release --locked
+        run: cargo build --release -p prism-dock
 
       - name: Package Windows .zip
         shell: pwsh
@@ -116,25 +137,31 @@ jobs:
             arch_label: x86_64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
+      - name: Build Frontend UI
+        run: npm --prefix ui ci && npm --prefix ui run build
+
       - name: Build macOS Release Binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release -p prism-dock --target ${{ matrix.target }}
 
       - name: Create PrismDock.app Bundle & .dmg Installer
         run: |
           mkdir -p dist
           APP_DIR="dist/dmg_stage/PrismDock.app/Contents"
           mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
-
           cp "target/${{ matrix.target }}/release/prism-dock" "$APP_DIR/MacOS/prism-dock"
           chmod +x "$APP_DIR/MacOS/prism-dock"
           cp packaging/Info.plist "$APP_DIR/Info.plist"
 
-          # Generate Retina AppIcon.icns from assets/logo.png
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "$ICONSET"
           sips -z 16 16     assets/logo.png --out "$ICONSET/icon_16x16.png" >/dev/null
@@ -150,13 +177,9 @@ jobs:
           iconutil -c icns "$ICONSET" -o "$APP_DIR/Resources/AppIcon.icns"
           rm -rf "$ICONSET"
 
-          # Ad-hoc codesign bundle so macOS Apple Silicon permits local execution
           codesign --force --deep --sign - "dist/dmg_stage/PrismDock.app"
           ln -s /Applications "dist/dmg_stage/Applications"
-
-          hdiutil create -volname "PrismDock" \
-            -srcfolder "dist/dmg_stage" \
-            -ov -format UDZO \
+          hdiutil create -volname "PrismDock" -srcfolder "dist/dmg_stage" -ov -format UDZO \
             "dist/PrismDock-macos-${{ matrix.arch_label }}.dmg"
           rm -rf "dist/dmg_stage"
 
@@ -174,13 +197,11 @@ jobs:
         with:
           path: release_files
           merge-multiple: true
-
       - name: Generate SHA256 Checksums
         run: |
           cd release_files
           sha256sum * > SHA256SUMS.txt
           ls -lh
-
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
