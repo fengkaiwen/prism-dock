@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { marked } from "marked";
 import {
   AlertTriangle,
   Check,
@@ -18,22 +17,8 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { api, copyText } from "../lib/ipc";
+import { renderSafeMarkdown } from "../lib/markdown";
 import type { AgentSettings } from "../types/prism";
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function renderSafeMarkdown(md: string): string {
-  // Escape raw HTML blocks before Markdown parsing so untrusted output cannot inject scripts
-  const safeInput = md.replace(/<\/?[a-zA-Z][^>]*>/g, (m) => escapeHtml(m));
-  return marked.parse(safeInput, { async: false, breaks: true, gfm: true }) as string;
-}
 
 const STARTER_PROMPTS = [
   "检查所有服务器当前健康状态并总结异常",

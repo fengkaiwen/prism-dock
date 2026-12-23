@@ -605,6 +605,7 @@ export interface UiPreferences {
   is_light: boolean;
   glass_alpha: number;
   show_agent_in_customer_mode: boolean;
+  preferred_view_mode?: "simple" | "pro" | null;
 }
 
 export interface NodeSnapshotView {

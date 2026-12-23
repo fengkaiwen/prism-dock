@@ -73,7 +73,7 @@ pub async fn save_ui_prefs(
     state: State<'_, AppBridgeState>,
 ) -> Result<UiPreferences, String> {
     let mut clamped = prefs;
-    clamped.glass_alpha = clamped.glass_alpha.clamp(0.42, 0.98);
+    clamped.normalize();
     clamped.save();
     let mut guard = state.mirror.write().await;
     guard.ui_prefs = clamped.clone();

@@ -8,6 +8,7 @@ import type {
   ConfirmRequest,
   HelpSendResult,
   HistoryRange,
+  HostMetricsSample,
   InitialStateSnapshot,
   LogEntry,
   NodeDerivedUpdate,
@@ -194,7 +195,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   nodes: {},
   selectedAlias: null,
   activeTab: "overview",
-  viewMode: "pro",
+  viewMode: "simple",
   historyRange: "Min30",
   timelineEvents: [],
   alertSettings: DEFAULT_ALERT_SETTINGS,
@@ -212,7 +213,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   helpResult: null,
   provisionProgress: null,
   provisionResult: null,
-  uiPrefs: { is_light: true, glass_alpha: 0.86, show_agent_in_customer_mode: false },
+  uiPrefs: {
+    is_light: true,
+    glass_alpha: 0.86,
+    show_agent_in_customer_mode: false,
+    preferred_view_mode: null,
+  },
   providerPresets: [],
   logDrawer: {
     open: false,
@@ -240,10 +246,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   hydrate: (snap) => {
     const firstAlias = snap.node_order[0] ?? null;
+    const savedView = snap.ui_prefs.preferred_view_mode;
     const defaultViewMode: ViewMode =
-      snap.vendor_state.mode === "Customer" && snap.vendor_state.customer_binding
-        ? "simple"
-        : "pro";
+      savedView === "simple" || savedView === "pro"
+        ? savedView
+        : snap.vendor_state.mode === "Operator"
+          ? "pro"
+          : "simple";
     set({
       hydrated: true,
       nodeOrder: snap.node_order,
@@ -349,10 +358,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         set((s) => {
           const cur = s.nodes[alias];
           if (!cur) return s;
-          const samples =
-            cur.live_samples.length >= MAX_LIVE_SAMPLES
-              ? [...cur.live_samples.slice(1), metrics]
-              : [...cur.live_samples, metrics];
+          const prevLast = cur.live_samples[cur.live_samples.length - 1];
+          let samples: HostMetricsSample[];
+          if (prevLast && metrics.timestamp_secs < prevLast.timestamp_secs) {
+            // Drop stale replayed sample older than hydrated snapshot
+            samples = cur.live_samples;
+          } else if (prevLast && metrics.timestamp_secs === prevLast.timestamp_secs) {
+            // Idempotent replacement if startup replay overlaps hydrated frame
+            samples = [...cur.live_samples.slice(0, -1), metrics];
+          } else if (cur.live_samples.length >= MAX_LIVE_SAMPLES) {
+            samples = [...cur.live_samples.slice(1), metrics];
+          } else {
+            samples = [...cur.live_samples, metrics];
+          }
           return {
             nodes: {
               ...s.nodes,
@@ -414,9 +432,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         st.pushToast(`${ev.data.channel}: ${ev.data.message}`, !ev.data.ok);
         break;
 
-      case "VendorStateUpdated":
-        set({ vendorState: ev.data });
+      case "VendorStateUpdated": {
+        const savedView = st.uiPrefs.preferred_view_mode;
+        if (savedView !== "simple" && savedView !== "pro") {
+          set({
+            vendorState: ev.data,
+            viewMode: ev.data.mode === "Operator" ? "pro" : "simple",
+          });
+        } else {
+          set({ vendorState: ev.data });
+        }
         break;
+      }
 
       case "NodePollingModeChanged": {
         const { alias, mode } = ev.data;
@@ -553,7 +580,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveTab: (tab) => set({ activeTab: tab }),
-  setViewMode: (mode) => set({ viewMode: mode }),
+  setViewMode: (mode) => {
+    set({ viewMode: mode });
+    get().updateUiPrefs({ preferred_view_mode: mode });
+  },
 
   setHistoryRange: (range) => {
     set({ historyRange: range });

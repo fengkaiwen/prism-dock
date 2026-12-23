@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { RotateCcw, X } from "lucide-react";
 import { useAppStore } from "./stores/appStore";
 import { api } from "./lib/ipc";
+import type { BackendEvent, NodeDerivedUpdate } from "./types/prism";
 import { Titlebar } from "./components/Titlebar";
 import { Sidebar } from "./components/Sidebar";
 import { ProWorkspace } from "./components/ProWorkspace";
@@ -33,23 +34,59 @@ export const App: React.FC = () => {
     let unlistenBackend: (() => void) | null = null;
     let unlistenDerived: (() => void) | null = null;
     let disposed = false;
+    let ready = false;
+    const pending: Array<
+      | { kind: "backend"; ev: BackendEvent }
+      | { kind: "derived"; upd: NodeDerivedUpdate }
+    > = [];
 
     (async () => {
-      try {
-        const snap = await api.getInitialState();
-        if (!disposed) hydrate(snap);
-      } catch (e) {
-        console.error("Failed to hydrate initial state:", e);
-      }
-      const u1 = await api.onBackendEvent((ev) => applyBackendEvent(ev));
-      const u2 = await api.onNodeDerived((upd) => applyNodeDerived(upd));
+      // Subscribe BEFORE requesting the initial snapshot so burst startup events are never dropped
+      const [u1, u2] = await Promise.all([
+        api.onBackendEvent((ev) => {
+          if (disposed) return;
+          if (!ready) {
+            pending.push({ kind: "backend", ev });
+          } else {
+            applyBackendEvent(ev);
+          }
+        }),
+        api.onNodeDerived((upd) => {
+          if (disposed) return;
+          if (!ready) {
+            pending.push({ kind: "derived", upd });
+          } else {
+            applyNodeDerived(upd);
+          }
+        }),
+      ]);
+
       if (disposed) {
         u1();
         u2();
-      } else {
-        unlistenBackend = u1;
-        unlistenDerived = u2;
+        return;
       }
+      unlistenBackend = u1;
+      unlistenDerived = u2;
+
+      try {
+        const snap = await api.getInitialState();
+        if (disposed) return;
+        hydrate(snap);
+      } catch (e) {
+        console.error("Failed to hydrate initial state:", e);
+      }
+
+      ready = true;
+      for (const item of pending) {
+        if (disposed) break;
+        if (item.kind === "backend") {
+          applyBackendEvent(item.ev);
+        } else {
+          applyNodeDerived(item.upd);
+        }
+      }
+      pending.length = 0;
     })();
 
     return () => {
