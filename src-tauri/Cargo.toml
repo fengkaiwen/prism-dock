@@ -6,6 +6,12 @@ authors = ["fengkaiwen"]
 description = "PrismDock — Agentless SSH multi-server hardware, Docker container, GPU & port topology real-time monitor with Tauri v2 + Apple Liquid Glass UI."
 license = "MIT"
 
+[features]
+# Embed `../ui/dist` into the binary by default so plain `cargo build --release -p prism-dock`
+# and CI workflows always produce standalone binaries (use `--no-default-features` for Vite devUrl).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

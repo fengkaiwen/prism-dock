@@ -204,7 +204,7 @@ export interface NodeHealthReport {
 }
 
 export type HistoryRange = "Min5" | "Min30" | "Hours24" | "Days7";
-export type AlertChannelKind = "Desktop" | "WeCom" | "DingTalk" | "Feishu";
+export type AlertChannelKind = "WeCom" | "DingTalk" | "Feishu";
 export type NodePollingMode = "Realtime" | "LowFreq";
 
 export interface TimelineEvent {
@@ -228,7 +228,6 @@ export interface HealthThresholds {
 }
 
 export interface AlertSettings {
-  desktop_enabled: boolean;
   notify_warning: boolean;
   cooldown_mins: number;
   thresholds: HealthThresholds;
@@ -605,6 +604,7 @@ export interface UiPreferences {
   is_light: boolean;
   glass_alpha: number;
   show_agent_in_customer_mode: boolean;
+  preferred_view_mode?: "simple" | "pro" | null;
 }
 
 export interface NodeSnapshotView {

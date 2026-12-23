@@ -124,6 +124,35 @@ pub fn evaluate_node_health(
             return finalize_report(issues, input.disk_days_to_full);
         }
         ConnectionState::Connecting => {
+            if let Some(since_ts) = input.offline_since_ts {
+                // Reconnecting after an outage/failure: keep reporting offline so the alert
+                // manager never emits a false "已恢复" + re-alert storm on every retry cycle.
+                let down_secs = (input.now_ts - since_ts).max(0);
+                if down_secs >= th.offline_grace_secs || !input.has_ever_connected {
+                    let mins = (down_secs / 60).max(1);
+                    let title = if input.has_ever_connected {
+                        format!("服务器已离线超过 {} 分钟", mins)
+                    } else {
+                        "服务器当前无法连接".into()
+                    };
+                    issues.push(HealthIssue {
+                        code: "offline".into(),
+                        level: HealthLevel::Critical,
+                        title,
+                        detail: "连接中断，正在自动重连...".into(),
+                        target: None,
+                    });
+                } else {
+                    issues.push(HealthIssue {
+                        code: "offline_brief".into(),
+                        level: HealthLevel::Warning,
+                        title: format!("连接暂时中断（{} 秒），正在自动重连", down_secs),
+                        detail: "正在尝试重新建立 SSH 连接...".into(),
+                        target: None,
+                    });
+                }
+                return finalize_report(issues, input.disk_days_to_full);
+            }
             if !input.has_ever_connected {
                 return NodeHealthReport {
                     level: HealthLevel::Healthy,
@@ -780,5 +809,48 @@ mod tests {
             compose_issue.title
         );
         assert!(r.issues.iter().any(|i| i.code == "container_oom:worker"));
+    }
+
+    #[test]
+    fn reconnecting_after_failure_never_reports_false_healthy() {
+        let th = HealthThresholds::default();
+        let sys = SystemInfo::default();
+        // Initial connect before any failure -> Healthy
+        let initial = evaluate_node_health(
+            &HealthEvalInput {
+                connection: &ConnectionState::Connecting,
+                offline_since_ts: None,
+                has_ever_connected: false,
+                now_ts: 1000,
+                sys_info: &sys,
+                latest: None,
+                recent_oom_ts: None,
+                docker: None,
+                escalating_containers: &[],
+                disk_days_to_full: None,
+            },
+            &th,
+        );
+        assert_eq!(initial.level, HealthLevel::Healthy);
+        assert!(initial.issues.is_empty());
+
+        // Subsequent reconnect attempt after a prior failure -> remains Critical offline
+        let retry = evaluate_node_health(
+            &HealthEvalInput {
+                connection: &ConnectionState::Connecting,
+                offline_since_ts: Some(980),
+                has_ever_connected: false,
+                now_ts: 1000,
+                sys_info: &sys,
+                latest: None,
+                recent_oom_ts: None,
+                docker: None,
+                escalating_containers: &[],
+                disk_days_to_full: None,
+            },
+            &th,
+        );
+        assert_eq!(retry.level, HealthLevel::Critical);
+        assert!(retry.issues.iter().any(|i| i.code == "offline"));
     }
 }

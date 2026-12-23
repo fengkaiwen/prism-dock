@@ -53,33 +53,18 @@ export const AlertSettingsModal: React.FC = () => {
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-[12.5px]">
           <div className="glass-subtle p-3 space-y-2">
-            <div className="font-semibold text-[12px]">通用通知开关</div>
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.desktop_enabled}
-                  onChange={(e) => setDraft({ ...draft, desktop_enabled: e.target.checked })}
-                />
-                <span>启用系统桌面通知</span>
-              </label>
-              <button
-                type="button"
-                onClick={() => testChannel("Desktop")}
-                className="btn-ghost px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
-              >
-                <Send className="w-3 h-3" />
-                <span>测试桌面通知</span>
-              </button>
-            </div>
+            <div className="font-semibold text-[12px]">通用告警策略</div>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={draft.notify_warning}
                 onChange={(e) => setDraft({ ...draft, notify_warning: e.target.checked })}
               />
-              <span>预警 (Warning) 级别也发送通知（关闭则仅发送异常 Critical）</span>
+              <span>预警 (Warning) 级别也推送群机器人通知（关闭则仅推送异常 Critical）</span>
             </label>
+            <div className="text-[11px] text-[var(--fg-muted)]">
+              提示：异常状态会在应用内顶栏、节点红黄绿灯及系统托盘徽标实时展示，不再弹出占用桌面资源的系统通知窗。
+            </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
