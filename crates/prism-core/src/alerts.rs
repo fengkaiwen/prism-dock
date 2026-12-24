@@ -301,22 +301,19 @@ impl AlertManager {
                             });
                         }
                     } else if cooldown_passed && should_notify_level {
-                        // Do not re-spam on low-priority reminders like reboot_required
-                        if issue.code != "reboot_required" {
-                            prev.last_notified_ts = now_ts;
-                            out.notifications.push(AlertNotification {
-                                alias: alias.to_string(),
-                                level: issue.level,
-                                is_recovery: false,
-                                title: format!(
-                                    "{} [{}] 持续异常：{}",
-                                    issue.level.emoji(),
-                                    alias,
-                                    issue.title
-                                ),
-                                body: issue.detail.clone(),
-                            });
-                        }
+                        prev.last_notified_ts = now_ts;
+                        out.notifications.push(AlertNotification {
+                            alias: alias.to_string(),
+                            level: issue.level,
+                            is_recovery: false,
+                            title: format!(
+                                "{} [{}] 持续异常：{}",
+                                issue.level.emoji(),
+                                alias,
+                                issue.title
+                            ),
+                            body: issue.detail.clone(),
+                        });
                     }
                 }
             }

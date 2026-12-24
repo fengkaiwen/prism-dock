@@ -348,17 +348,6 @@ pub fn evaluate_node_health(
                 });
             }
         }
-
-        // 2h. System reboot required for security updates
-        if m.reboot_required {
-            issues.push(HealthIssue {
-                code: "reboot_required".into(),
-                level: HealthLevel::Warning,
-                title: "系统已安装更新，需要重启服务器以生效".into(),
-                detail: "检测到 /var/run/reboot-required，请在业务低峰期安排重启。".into(),
-                target: None,
-            });
-        }
     }
 
     // 3. Docker container & Compose application health
@@ -650,7 +639,9 @@ mod tests {
     fn healthy_server_verdict() {
         let conn = online_state();
         let sys = base_sys();
-        let sample = base_sample();
+        let mut sample = base_sample();
+        // Routine OS updates pending reboot should NOT trigger a warning alert.
+        sample.reboot_required = true;
         let r = evaluate_node_health(
             &HealthEvalInput {
                 connection: &conn,
