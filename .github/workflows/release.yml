@@ -52,21 +52,36 @@ jobs:
           mkdir -p dist
 
           STAGE_TAR="dist/prism-dock-linux-x86_64"
-          mkdir -p "$STAGE_TAR"
+          mkdir -p "$STAGE_TAR/icons"
           cp target/release/prism-dock LICENSE README.md "$STAGE_TAR/"
           cp assets/logo.png "$STAGE_TAR/prism-dock.png"
+          cp assets/icon-256.png "$STAGE_TAR/icons/256x256.png"
+          cp src-tauri/icons/128x128.png "$STAGE_TAR/icons/128x128.png"
+          cp src-tauri/icons/48x48.png "$STAGE_TAR/icons/48x48.png"
+          cp src-tauri/icons/32x32.png "$STAGE_TAR/icons/32x32.png"
           cp packaging/prism-dock.desktop "$STAGE_TAR/"
+          cp packaging/install-linux-desktop.sh "$STAGE_TAR/"
+          chmod 755 "$STAGE_TAR/prism-dock" "$STAGE_TAR/install-linux-desktop.sh"
           tar -C dist -czf "dist/prism-dock-linux-x86_64.tar.gz" "prism-dock-linux-x86_64"
           rm -rf "$STAGE_TAR"
 
           DEB_ROOT="dist/deb_build"
           mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" \
-            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
+            "$DEB_ROOT/usr/share/pixmaps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/48x48/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/32x32/apps"
           cp target/release/prism-dock "$DEB_ROOT/usr/bin/prism-dock"
           chmod 755 "$DEB_ROOT/usr/bin/prism-dock"
           cp packaging/prism-dock.desktop "$DEB_ROOT/usr/share/applications/prism-dock.desktop"
           cp assets/logo.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/prism-dock.png"
           cp assets/icon-256.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/prism-dock.png"
+          cp assets/icon-256.png "$DEB_ROOT/usr/share/pixmaps/prism-dock.png"
+          cp src-tauri/icons/128x128.png "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps/prism-dock.png"
+          cp src-tauri/icons/48x48.png "$DEB_ROOT/usr/share/icons/hicolor/48x48/apps/prism-dock.png"
+          cp src-tauri/icons/32x32.png "$DEB_ROOT/usr/share/icons/hicolor/32x32/apps/prism-dock.png"
 
           cat > "$DEB_ROOT/DEBIAN/control" <<EOF
           Package: prism-dock
@@ -79,6 +94,31 @@ jobs:
           Description: PrismDock - Agentless SSH Server & Docker Real-Time Monitor
            Lightweight Tauri v2 (Rust + TypeScript) Apple Liquid Glass desktop monitor.
           EOF
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          exit 0
+          EOF
+
+          cat > "$DEB_ROOT/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          exit 0
+          EOF
+          chmod 755 "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/postrm"
 
           dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/prism-dock_${VERSION}_amd64.deb"
           rm -rf "$DEB_ROOT"

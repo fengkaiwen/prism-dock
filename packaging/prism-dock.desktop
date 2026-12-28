@@ -8,5 +8,6 @@ Exec=/usr/bin/prism-dock
 Icon=prism-dock
 Terminal=false
 Categories=System;Monitor;Network;
+StartupNotify=true
 StartupWMClass=prism-dock
-Keywords=ssh;docker;server;monitor;devops;
+Keywords=ssh;docker;server;monitor;devops;棱镜;监控;
