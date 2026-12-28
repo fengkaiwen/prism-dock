@@ -1113,7 +1113,8 @@ async fn forward_and_snapshot(
     let mut has_ever_connected: HashSet<String> = HashSet::new();
     let mut recent_oom_ts: HashMap<String, i64> = HashMap::new();
     let mut prev_restart_counts: HashMap<String, HashMap<String, u32>> = HashMap::new();
-    let mut escalating_containers: HashMap<String, HashSet<String>> = HashMap::new();
+    // alias -> (container_id -> last timestamp when restart_count increased or state was "restarting")
+    let mut escalating_containers: HashMap<String, HashMap<String, i64>> = HashMap::new();
     let mut disk_forecast_cache: HashMap<String, (i64, Option<f32>)> = HashMap::new();
     let mut last_health: HashMap<String, NodeHealthReport> = HashMap::new();
     let mut loaded_initial_history: HashSet<String> = HashSet::new();
@@ -1156,6 +1157,8 @@ async fn forward_and_snapshot(
                                 list.iter().map(|s| s.alias.as_str()).collect();
                             snaps.retain(|k, _| keep.contains(k.as_str()));
                             offline_since.retain(|k, _| keep.contains(k.as_str()));
+                            prev_restart_counts.retain(|k, _| keep.contains(k.as_str()));
+                            escalating_containers.retain(|k, _| keep.contains(k.as_str()));
                             last_health.retain(|k, _| keep.contains(k.as_str()));
                             for s in list {
                                 snaps.entry(s.alias.clone()).or_default().config = Some(s.clone());
@@ -1222,24 +1225,15 @@ async fn forward_and_snapshot(
                                 let prev_rc =
                                     prev_restart_counts.entry(alias.clone()).or_default();
                                 let esc = escalating_containers.entry(alias.clone()).or_default();
-                                for c in &docker.containers {
-                                    if let Some(&old_rc) = prev_rc.get(&c.id) {
-                                        if c.restart_count > old_rc {
-                                            esc.insert(c.id.clone());
-                                        }
-                                    }
-                                    prev_rc.insert(c.id.clone(), c.restart_count);
-                                    if c.is_running()
-                                        && c.health.as_deref() != Some("unhealthy")
-                                        && c.restart_count == 0
-                                    {
-                                        esc.remove(&c.id);
-                                    }
+                                update_restart_escalations(
+                                    &docker.containers,
+                                    prev_rc,
+                                    esc,
+                                    now_ts,
+                                );
+                                if esc.is_empty() {
+                                    escalating_containers.remove(alias);
                                 }
-                                let active_ids: HashSet<&str> =
-                                    docker.containers.iter().map(|c| c.id.as_str()).collect();
-                                prev_rc.retain(|id, _| active_ids.contains(id.as_str()));
-                                esc.retain(|id| active_ids.contains(id.as_str()));
                             }
                             let mut h = history.lock().await;
                             let mut next_id = || h.next_event_id();
@@ -1304,6 +1298,34 @@ async fn forward_and_snapshot(
                 for alias in offline_since.keys() {
                     aliases_to_eval.push(alias.clone());
                 }
+                // Prune restart-loop escalations whose cooldown expired between Docker polls.
+                if !escalating_containers.is_empty() {
+                    let snaps = snapshots.read().await;
+                    let esc_aliases: Vec<String> = escalating_containers.keys().cloned().collect();
+                    for alias in esc_aliases {
+                        let cleared = match (snaps.get(&alias), escalating_containers.get_mut(&alias))
+                        {
+                            (Some(node), Some(esc)) if node.docker.available => {
+                                prune_expired_restart_escalations(
+                                    &node.docker.containers,
+                                    esc,
+                                    now_ts,
+                                )
+                            }
+                            _ => false,
+                        };
+                        if escalating_containers
+                            .get(&alias)
+                            .map(|m| m.is_empty())
+                            .unwrap_or(false)
+                        {
+                            escalating_containers.remove(&alias);
+                        }
+                        if cleared && !aliases_to_eval.contains(&alias) {
+                            aliases_to_eval.push(alias);
+                        }
+                    }
+                }
             }
             Wake::Reeval => {
                 let snaps = snapshots.read().await;
@@ -1339,7 +1361,7 @@ async fn forward_and_snapshot(
                         .unwrap_or(ConnectionState::Connecting);
                     let esc_vec: Vec<String> = escalating_containers
                         .get(&alias)
-                        .map(|s| s.iter().cloned().collect())
+                        .map(|m| m.keys().cloned().collect())
                         .unwrap_or_default();
                     let docker_ref = if node.docker.available {
                         Some(&node.docker)
@@ -2783,5 +2805,219 @@ pub fn cleanup_runtime_sock_dir() {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// Clear a container's "restarting repeatedly" escalation after it stays running and
+/// non-unhealthy for this many seconds without `restart_count` increasing again.
+/// Docker Engine never resets `RestartCount` to 0 automatically after auto-restart recovery.
+const RESTART_ESCALATION_COOLDOWN_SECS: i64 = 180;
+
+fn update_restart_escalations(
+    containers: &[crate::model::ContainerServiceInfo],
+    prev_rc: &mut HashMap<String, u32>,
+    esc: &mut HashMap<String, i64>,
+    now_ts: i64,
+) {
+    for c in containers {
+        let bumped = prev_rc
+            .get(&c.id)
+            .map(|&old_rc| c.restart_count > old_rc)
+            .unwrap_or(false);
+        prev_rc.insert(c.id.clone(), c.restart_count);
+
+        if bumped || c.state == "restarting" {
+            esc.insert(c.id.clone(), now_ts);
+        } else if matches!(c.state.as_str(), "exited" | "dead") {
+            // Stopped containers are reported by stopped/OOM rules, not "restarting repeatedly".
+            esc.remove(&c.id);
+        } else if c.is_running() && c.health.as_deref() != Some("unhealthy") {
+            let should_clear = c.restart_count == 0
+                || esc
+                    .get(&c.id)
+                    .map(|&last_ts| {
+                        now_ts.saturating_sub(last_ts) >= RESTART_ESCALATION_COOLDOWN_SECS
+                    })
+                    .unwrap_or(false);
+            if should_clear {
+                esc.remove(&c.id);
+            }
+        }
+    }
+    let active_ids: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
+    prev_rc.retain(|id, _| active_ids.contains(id.as_str()));
+    esc.retain(|id, _| active_ids.contains(id.as_str()));
+}
+
+fn prune_expired_restart_escalations(
+    containers: &[crate::model::ContainerServiceInfo],
+    esc: &mut HashMap<String, i64>,
+    now_ts: i64,
+) -> bool {
+    let before = esc.len();
+    let by_id: HashMap<&str, &crate::model::ContainerServiceInfo> =
+        containers.iter().map(|c| (c.id.as_str(), c)).collect();
+    esc.retain(|id, &mut last_ts| {
+        let Some(c) = by_id.get(id.as_str()) else {
+            return false;
+        };
+        if c.is_running() && c.health.as_deref() != Some("unhealthy") {
+            c.restart_count > 0
+                && now_ts.saturating_sub(last_ts) < RESTART_ESCALATION_COOLDOWN_SECS
+        } else {
+            !matches!(c.state.as_str(), "exited" | "dead")
+        }
+    });
+    esc.len() != before
+}
+
+#[cfg(test)]
+mod restart_escalation_tests {
+    use super::*;
+    use crate::model::ContainerServiceInfo;
+
+    fn make_container(
+        id: &str,
+        state: &str,
+        health: Option<&str>,
+        restart_count: u32,
+    ) -> ContainerServiceInfo {
+        ContainerServiceInfo {
+            id: id.into(),
+            short_id: id.chars().take(12).collect(),
+            name: id.into(),
+            image: "app:latest".into(),
+            compose_project: None,
+            compose_service: None,
+            state: state.into(),
+            status_text: state.into(),
+            health: health.map(str::to_string),
+            network_mode: "bridge".into(),
+            root_pid: None,
+            service_role: "Web".into(),
+            main_process: "node".into(),
+            cpu_pct: 0.0,
+            mem_usage_bytes: 0,
+            mem_limit_bytes: 0,
+            mem_pct: 0.0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            blk_read_bytes: 0,
+            blk_write_bytes: 0,
+            ports: vec![],
+            restart_count,
+            exit_code: Some(0),
+            oom_killed: false,
+            finished_at: None,
+            restart_policy: Some("unless-stopped".into()),
+        }
+    }
+
+    #[test]
+    fn clears_escalation_after_stable_cooldown_even_when_docker_restart_count_stays_nonzero() {
+        let mut prev_rc = HashMap::new();
+        let mut esc = HashMap::new();
+
+        // Baseline: running with 0 restarts
+        let c0 = vec![make_container("hubei-cs-api", "running", Some("healthy"), 0)];
+        update_restart_escalations(&c0, &mut prev_rc, &mut esc, 1_000);
+        assert!(esc.is_empty());
+
+        // Host boot race: restarts jump to 6, then container stabilizes healthy (Docker keeps RestartCount=6)
+        let c1 = vec![make_container("hubei-cs-api", "running", Some("healthy"), 6)];
+        update_restart_escalations(&c1, &mut prev_rc, &mut esc, 1_030);
+        assert!(esc.contains_key("hubei-cs-api"));
+
+        // Still within 180s stability window -> stays escalating
+        update_restart_escalations(&c1, &mut prev_rc, &mut esc, 1_209);
+        assert!(esc.contains_key("hubei-cs-api"));
+
+        // Reaches 180s without further restarts -> automatically clears despite restart_count == 6
+        update_restart_escalations(&c1, &mut prev_rc, &mut esc, 1_210);
+        assert!(esc.is_empty());
+    }
+
+    #[test]
+    fn resets_cooldown_on_continued_restarts_and_holds_while_unhealthy() {
+        let mut prev_rc = HashMap::new();
+        let mut esc = HashMap::new();
+
+        update_restart_escalations(
+            &[make_container("api", "running", Some("healthy"), 0)],
+            &mut prev_rc,
+            &mut esc,
+            1_000,
+        );
+        update_restart_escalations(
+            &[make_container("api", "running", Some("healthy"), 2)],
+            &mut prev_rc,
+            &mut esc,
+            1_010,
+        );
+        assert_eq!(esc.get("api"), Some(&1_010));
+
+        // Another crash at t=1110 refreshes the timer
+        update_restart_escalations(
+            &[make_container("api", "running", Some("unhealthy"), 3)],
+            &mut prev_rc,
+            &mut esc,
+            1_110,
+        );
+        assert_eq!(esc.get("api"), Some(&1_110));
+
+        // Even 200s later, while still unhealthy, escalation must NOT clear
+        update_restart_escalations(
+            &[make_container("api", "running", Some("unhealthy"), 3)],
+            &mut prev_rc,
+            &mut esc,
+            1_350,
+        );
+        assert!(esc.contains_key("api"));
+
+        // Once healthy again with >= 180s since last restart bump, it clears
+        update_restart_escalations(
+            &[make_container("api", "running", Some("healthy"), 3)],
+            &mut prev_rc,
+            &mut esc,
+            1_360,
+        );
+        assert!(esc.is_empty());
+    }
+
+    #[test]
+    fn clears_immediately_on_manual_stop_or_zero_count_and_via_periodic_prune() {
+        let mut prev_rc = HashMap::new();
+        let mut esc = HashMap::new();
+
+        update_restart_escalations(
+            &[make_container("a", "running", Some("healthy"), 0), make_container("b", "running", None, 0)],
+            &mut prev_rc,
+            &mut esc,
+            100,
+        );
+        update_restart_escalations(
+            &[make_container("a", "running", Some("healthy"), 4), make_container("b", "running", None, 2)],
+            &mut prev_rc,
+            &mut esc,
+            110,
+        );
+        assert_eq!(esc.len(), 2);
+
+        // Container "a" is manually stopped -> removed so stopped-container rule applies instead
+        let snap = vec![
+            make_container("a", "exited", None, 4),
+            make_container("b", "running", None, 2),
+        ];
+        update_restart_escalations(&snap, &mut prev_rc, &mut esc, 120);
+        assert!(!esc.contains_key("a"));
+        assert!(esc.contains_key("b"));
+
+        // Periodic tick before cooldown expires changes nothing
+        assert!(!prune_expired_restart_escalations(&snap, &mut esc, 289));
+        assert!(esc.contains_key("b"));
+
+        // Periodic tick once cooldown expires clears "b"
+        assert!(prune_expired_restart_escalations(&snap, &mut esc, 290));
+        assert!(esc.is_empty());
     }
 }
